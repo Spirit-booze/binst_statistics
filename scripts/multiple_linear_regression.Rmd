@@ -395,3 +395,38 @@ data.frame(
 
 $R^2$ чуть вырос, $R^2_{adj}$ — нет (чаще чуть падает). В отчётах
 множественной регрессии приводим $R^2_{adj}$.
+
+## Проверка гипотез о коэффициентах
+
+Для каждого коэффициента $\beta_j$ проверяют:
+
+$$H_0:\beta_j=0, \qquad H_A:\beta_j\neq0.$$
+
+Тестовая статистика та же по идее, что в простой регрессии:
+
+$$t=\frac{\hat\beta_j}{SE(\hat\beta_j)}, \qquad df=n-p-1$$
+
+```{r t-tests-coefficients}
+coef(summary(fit_peng_cont))
+```
+
+## Общая значимость модели
+
+Другой вопрос, чем t-тесты:
+
+$$H_0:\beta_1=\beta_2=\ldots=\beta_p=0
+\qquad\text{против}\qquad
+H_A:\text{хотя бы один }\beta_j\neq0$$
+
+$H_0$ — «модель не лучше общего среднего» (эквивалентно: $R^2=0$
+в генеральной совокупности).
+
+$$F=\frac{MS_r}{MS_e}, \qquad df=(p,\;n-p-1)$$
+
+```{r f-test-overall}
+fstat <- summary(fit_peng_cont)$fstatistic
+fstat
+
+pf(fstat["value"], fstat["numdf"], fstat["dendf"], lower.tail = FALSE)
+```
+
