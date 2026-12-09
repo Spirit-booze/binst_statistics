@@ -1,0 +1,2494 @@
+---
+title: "Многомерные данные 1"
+subtitle: "От матрицы расстояний до проверки групповых различий: MANOVA и PERMANOVA"
+author: "Иван Валиев"
+date: "`r Sys.Date()`"
+output:
+  slidy_presentation:
+    self_contained: true
+    math_method: katex
+    fig_width: 9
+    fig_height: 4.8
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center",
+  dev = "png",
+  fig.retina = 2
+)
+
+library(ggplot2)
+
+penguins_raw <- palmerpenguins::penguins
+vars <- c(
+  "bill_length_mm", "bill_depth_mm",
+  "flipper_length_mm", "body_mass_g"
+)
+peng <- penguins_raw[complete.cases(penguins_raw[, c("species", vars)]), ]
+
+species_cols <- c(
+  Adelie = "#0072B2",
+  Chinstrap = "#D55E00",
+  Gentoo = "#009E73"
+)
+
+theme_set(
+  theme_minimal(base_size = 18, base_family = "sans") +
+    theme(
+      panel.grid.minor = element_blank(),
+      legend.position = "none",
+      plot.title = element_text(face = "bold")
+    )
+)
+
+# Небольшая подвыборка для схемы отклонений.
+set.seed(42)
+peng_small <- do.call(rbind, lapply(split(peng, peng$species), function(d) {
+  d[sample(seq_len(nrow(d)), 12), , drop = FALSE]
+}))
+rownames(peng_small) <- NULL
+peng_small$x <- as.numeric(peng_small$species) +
+  runif(nrow(peng_small), -0.16, 0.16)
+group_means <- aggregate(bill_length_mm ~ species, data = peng_small, FUN = mean)
+group_means$x <- as.numeric(group_means$species)
+grand_mean_small <- mean(peng_small$bill_length_mm)
+
+# По одному пингвину каждого вида для попарных сравнений.
+targets <- c(Adelie = 38, Chinstrap = 50, Gentoo = 46)
+selected <- do.call(rbind, lapply(names(targets), function(s) {
+  d <- peng[peng$species == s, ]
+  d[which.min(abs(d$bill_length_mm - targets[[s]])), , drop = FALSE]
+}))
+rownames(selected) <- NULL
+
+x_a <- selected$bill_length_mm[selected$species == "Adelie"]
+x_c <- selected$bill_length_mm[selected$species == "Chinstrap"]
+x_g <- selected$bill_length_mm[selected$species == "Gentoo"]
+one_links <- data.frame(
+  x = c(x_a, x_c, x_a),
+  xend = c(x_c, x_g, x_g),
+  y = c(0.10, 0.10, 0.24),
+  yend = c(0.10, 0.10, 0.24),
+  lab = sprintf("%.1f мм", c(abs(x_a - x_c), abs(x_c - x_g), abs(x_a - x_g)))
+)
+
+# Два объекта для евклидова расстояния на плоскости.
+pair2 <- selected[selected$species %in% c("Adelie", "Gentoo"), ]
+pair2 <- pair2[order(pair2$species), ]
+a2 <- pair2[1, ]
+b2 <- pair2[2, ]
+
+plot_bill_distance <- function() {
+  ggplot(peng, aes(bill_length_mm, bill_depth_mm)) +
+    geom_point(colour = "grey82", size = 1.2, alpha = 0.55) +
+    geom_segment(
+      aes(x = a2$bill_length_mm, xend = b2$bill_length_mm,
+          y = a2$bill_depth_mm, yend = b2$bill_depth_mm),
+      inherit.aes = FALSE, colour = "#17324D", linewidth = 1.2
+    ) +
+    geom_segment(
+      aes(x = a2$bill_length_mm, xend = b2$bill_length_mm,
+          y = a2$bill_depth_mm, yend = a2$bill_depth_mm),
+      inherit.aes = FALSE, colour = "#D55E00", linewidth = 1,
+      linetype = "dashed"
+    ) +
+    geom_segment(
+      aes(x = b2$bill_length_mm, xend = b2$bill_length_mm,
+          y = a2$bill_depth_mm, yend = b2$bill_depth_mm),
+      inherit.aes = FALSE, colour = "#D55E00", linewidth = 1,
+      linetype = "dashed"
+    ) +
+    geom_point(
+      data = pair2, aes(colour = species), size = 5
+    ) +
+    geom_text(
+      data = pair2,
+      aes(label = species, colour = species),
+      nudge_y = 0.75, size = 5, fontface = "bold"
+    ) +
+    scale_colour_manual(values = species_cols) +
+    labs(x = "Длина клюва, мм", y = "Глубина клюва, мм") +
+    theme_minimal(base_size = 16) +
+    theme(
+      panel.grid.minor = element_blank(),
+      legend.position = "none"
+    )
+}
+```
+
+## Снова пингвины: продолжаем знакомый разбор
+
+<style>
+.slide {
+  background: #F7F8FA;
+  color: #24313D;
+  padding-left: 55px;
+  padding-right: 55px;
+}
+.slide h1, .slide h2 {
+  color: #17324D;
+  font-family: "FreeSans", sans-serif;
+  letter-spacing: -0.02em;
+}
+.slide h2 {
+  border-bottom: 3px solid #2A7F86;
+  padding-bottom: 10px;
+  margin-bottom: 24px;
+}
+.slide p, .slide li {
+  font-size: 25px;
+  line-height: 1.30;
+}
+.slide li { margin-bottom: 9px; }
+.slide strong { color: #17324D; }
+.question {
+  background: #E8F2F2;
+  border-left: 7px solid #2A7F86;
+  padding: 16px 24px;
+  margin: 18px 0;
+  font-size: 27px;
+  line-height: 1.28;
+}
+.note {
+  color: #586875;
+  font-size: 20px !important;
+  margin-top: 16px;
+}
+.columns { display: flex; gap: 26px; align-items: stretch; }
+.column { flex: 1; }
+.card {
+  background: white;
+  border: 1px solid #D8E0E5;
+  border-top: 5px solid #2A7F86;
+  border-radius: 8px;
+  padding: 15px 20px;
+  margin-bottom: 15px;
+}
+.card h3 { color: #17324D; margin: 0 0 8px 0; font-size: 26px; }
+.card p { font-size: 22px; margin: 6px 0; }
+.orange { border-top-color: #D55E00; }
+.blue { border-top-color: #0072B2; }
+.green { border-top-color: #009E73; }
+.big { font-size: 31px !important; }
+.center { text-align: center; }
+.map-card { padding: 8px 13px; margin-bottom: 9px; }
+.map-card h3 { font-size: 21px; margin-bottom: 2px; }
+.map-card p { font-size: 17px; line-height: 1.15; margin: 3px 0; }
+.map-card img { max-height: 105px; width: auto; }
+.map-card p:has(img) { margin: 0; text-align: center; }
+.map-table { font-size: 19px !important; line-height: 1.2 !important; }
+.map-table th { background: #E8F2F2; color: #17324D; }
+.map-table th, .map-table td { padding: 9px 10px; }
+@page { size: 13.333in 7.5in; margin: 0; }
+@media print {
+  html, body { margin: 0 !important; padding: 0 !important; background: #F7F8FA; }
+  .slide {
+    width: 13.333in !important;
+    height: 7.5in !important;
+    box-sizing: border-box;
+    padding: 36px 55px !important;
+    overflow: hidden;
+    page-break-before: always !important;
+    page-break-after: auto !important;
+    break-after: auto !important;
+  }
+  .slide.titlepage { page-break-before: avoid !important; }
+  #slidy-toolbar, #slidy-help { display: none !important; }
+}
+</style>
+
+В лекциях по ANOVA мы уже работали с `palmerpenguins::penguins`: **344 пингвина, три вида, несколько морфометрических характеристик**.
+
+::: {.columns}
+::: {.column}
+::: {.card .blue}
+### Тогда
+Один числовой отклик, заранее известные группы, групповые средние и разложение сумм квадратов.
+:::
+:::
+::: {.column}
+::: {.card .green}
+### Теперь
+Тот же набор данных, но каждый объект постепенно превращается в точку в пространстве нескольких признаков.
+:::
+:::
+:::
+
+::: {.question}
+Начнём с уже знакомой длины клюва — и будем добавлять измерения по одному.
+:::
+
+## Один признак: виды пингвинов различаются?
+
+```{r one-variable, fig.width=8.6, fig.height=4.1}
+ggplot(peng, aes(species, bill_length_mm, colour = species)) +
+  geom_boxplot(outlier.shape = NA, linewidth = 0.8, colour = "grey55") +
+  geom_point(
+    position = position_jitter(width = 0.13, seed = 42),
+    alpha = 0.45, size = 1.8
+  ) +
+  scale_colour_manual(values = species_cols) +
+  labs(x = "Вид", y = "Длина клюва, мм") +
+  coord_cartesian(clip = "off")
+```
+
+::: {.question}
+Какие-то различия видны уже здесь. Но полностью ли один признак описывает различия между видами?
+:::
+
+## Общее среднее, групповые средние и отклонения
+
+Оставим по 12 пингвинов каждого вида, чтобы были видны отдельные наблюдения.
+
+```{r anova-deviations, fig.width=8.3, fig.height=3.2}
+ggplot(peng_small, aes(x = x, y = bill_length_mm)) +
+  geom_hline(
+    yintercept = grand_mean_small, colour = "#2A7F86",
+    linewidth = 1.1, linetype = "dashed"
+  ) +
+  geom_segment(
+    data = merge(
+      peng_small,
+      group_means[, c("species", "bill_length_mm")],
+      by = "species", suffixes = c("", "_group")
+    ),
+    aes(xend = x, yend = bill_length_mm_group),
+    colour = "grey65", linewidth = 0.45
+  ) +
+  geom_point(aes(colour = species), size = 2.4, alpha = 0.85) +
+  geom_segment(
+    data = group_means,
+    aes(x = x - 0.30, xend = x + 0.30,
+        y = bill_length_mm, yend = bill_length_mm),
+    inherit.aes = FALSE, colour = "#17324D", linewidth = 1.4
+  ) +
+  scale_colour_manual(values = species_cols) +
+  scale_x_continuous(breaks = 1:3, labels = levels(peng$species)) +
+  labs(x = "Вид", y = "Длина клюва, мм")
+```
+
+Пунктир — **общее среднее**; тёмные отрезки — **групповые средние**; серые линии — **отклонения наблюдений** от групповых средних.
+
+::: {.question}
+ANOVA работает с квадратами отклонений от средних. А как сравнивать отдельные объекты друг с другом?
+:::
+
+## А насколько далеки отдельные пингвины?
+
+Возьмём по одному пингвину каждого вида и проведём линии между парами.
+
+```{r pairwise-one-dimension, fig.width=9, fig.height=3.5}
+ggplot(selected, aes(bill_length_mm, 0, colour = species)) +
+  geom_hline(yintercept = 0, colour = "grey75", linewidth = 0.8) +
+  geom_segment(
+    data = one_links,
+    aes(x = x, xend = xend, y = y, yend = yend),
+    inherit.aes = FALSE, colour = "#17324D", linewidth = 1
+  ) +
+  geom_text(
+    data = one_links,
+    aes(x = (x + xend) / 2, y = y + 0.055, label = lab),
+    inherit.aes = FALSE, colour = "#17324D", size = 5
+  ) +
+  geom_point(size = 5) +
+  geom_text(
+    aes(label = species), nudge_y = -0.055,
+    size = 5, fontface = "bold", show.legend = FALSE
+  ) +
+  scale_colour_manual(values = species_cols) +
+  coord_cartesian(ylim = c(-0.11, 0.36), clip = "off") +
+  labs(x = "Длина клюва, мм", y = NULL) +
+  theme(
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    panel.grid = element_blank()
+  )
+```
+
+::: {.question}
+Как далеки отдельные пингвины друг от друга **в контексте длины клюва**? Как записать различие каждой пары числом?
+:::
+
+## На прямой: расстояние и его квадрат
+
+Для двух значений $x_i$ и $x_j$ обычное расстояние на прямой:
+
+$$
+d_{ij} = |x_i - x_j|.
+$$
+
+Для разложения изменчивости особенно удобен **квадрат этой разности**:
+
+$$
+d_{ij}^2 = (x_i - x_j)^2.
+$$
+
+Например, для пингвинов Adelie и Chinstrap с нашего графика:
+
+$$
+(x_A-x_C)^2 =
+(`r sprintf("%.1f", x_a)`-`r sprintf("%.1f", x_c)`)^2 =
+`r sprintf("%.1f", (x_a-x_c)^2)`\ \text{мм}^2.
+$$
+
+- квадрат неотрицателен и не зависит от порядка объектов в паре;
+- чем больше различие, тем заметнее его вклад;
+- именно квадраты отклонений складываются в знакомые суммы $SS$.
+
+::: {.note}
+Терминологическая оговорка: $|x_i-x_j|$ — расстояние, а $(x_i-x_j)^2$ — его квадрат. Для ANOVA и дальнейшего разложения изменчивости удобен второй.
+:::
+
+## Два признака: появляется структура
+
+Добавим вторую характеристику — **глубину клюва**.
+
+```{r two-variables, fig.width=9, fig.height=4.8}
+ggplot(
+  peng,
+  aes(bill_length_mm, bill_depth_mm, colour = species, shape = species)
+) +
+  geom_point(alpha = 0.72, size = 2.7) +
+  scale_colour_manual(values = species_cols) +
+  labs(x = "Длина клюва, мм", y = "Глубина клюва, мм") +
+  theme(legend.position = "right", legend.title = element_blank())
+```
+
+Теперь объект — уже не одно число, а **точка в двумерном пространстве признаков**.
+
+## Два признака: расстояние между объектами
+
+Выделим двух пингвинов. Разность по каждому признаку — катет, а расстояние между объектами — гипотенуза.
+
+```{r euclidean-distance, fig.width=7.8, fig.height=3.25}
+plot_bill_distance()
+```
+
+$$
+d_{ij}
+=
+\sqrt{
+(\text{длина}_i-\text{длина}_j)^2+
+(\text{глубина}_i-\text{глубина}_j)^2
+}
+=
+\sqrt{\Delta x_{ij}^2+\Delta y_{ij}^2}.
+$$
+
+Каждое слагаемое под корнем — **квадрат разности по одной координате**.
+
+## Два признака: то же расстояние
+
+```{r euclidean-distance-repeat, fig.width=7.4, fig.height=2.65}
+plot_bill_distance()
+```
+
+$$
+d_{ij}=\sqrt{\Delta x_{ij}^2+\Delta y_{ij}^2}.
+$$
+
+::: {.question style="font-size:23px;"}
+**А если таких параметров много?** Что, если нас интересует, расходятся ли наблюдения в пространстве признаков вообще? Как задать различие между объектами, когда координат уже не две, а десять или сто?
+:::
+
+## Объект становится вектором признаков
+
+У каждого пингвина есть четыре морфометрические характеристики:
+
+$$
+\mathbf x_i =
+\begin{pmatrix}
+\text{длина клюва}\\
+\text{глубина клюва}\\
+\text{длина ласта}\\
+\text{масса тела}
+\end{pmatrix}.
+$$
+
+Нарисовать четырёхмерную точку напрямую уже не получится. Но **вектор объекта**, разности по координатам и обобщение расстояния остаются формально определёнными:
+
+$$
+d_{ij}=\sqrt{\sum_{k=1}^{p}(x_{ik}-x_{jk})^2}.
+$$
+
+::: {.question}
+Различаются ли три вида по **совокупности морфологических признаков**, а не по каждому столбцу по отдельности?
+:::
+
+## Что мы называем многомерными данными?
+
+::: {.question}
+**Центральный объект многомерного анализа — матрица $n \times p$.** В подавляющем большинстве задач различие между методами — это различие в том, как мы смотрим на эту матрицу.
+:::
+
+- **строка** — объект наблюдения: пингвин, пациент, участок;
+- **столбец** — признак: измерение, белок, вид растения;
+- **ячейка** $x_{ij}$ — значение признака $j$ у объекта $i$.
+
+$$
+X =
+\begin{pmatrix}
+x_{11} & x_{12} & \cdots & x_{1p}\\
+x_{21} & x_{22} & \cdots & x_{2p}\\
+\vdots & \vdots & \ddots & \vdots\\
+x_{n1} & x_{n2} & \cdots & x_{np}
+\end{pmatrix}
+=
+\begin{pmatrix}
+\mathbf x_1^\top\\
+\mathbf x_2^\top\\
+\vdots\\
+\mathbf x_n^\top
+\end{pmatrix}.
+$$
+
+Здесь $n$ — число объектов, $p$ — число признаков.
+
+```{r map-data, include=FALSE}
+# PCA и UMAP на одних и тех же стандартизированных признаках.
+X_scaled <- scale(peng[, vars])
+pca <- prcomp(X_scaled)
+set.seed(42)
+umap_layout <- umap::umap(X_scaled)$layout
+
+ord <- rbind(
+  data.frame(
+    x = pca$x[, 1], y = pca$x[, 2],
+    method = "PCA", species = peng$species
+  ),
+  data.frame(
+    x = umap_layout[, 1], y = umap_layout[, 2],
+    method = "UMAP", species = peng$species
+  )
+)
+ord$x <- as.numeric(ave(ord$x, ord$method, FUN = function(z) scale(z)))
+ord$y <- as.numeric(ave(ord$y, ord$method, FUN = function(z) scale(z)))
+
+# Небольшая подвыборка для читаемой дендрограммы.
+set.seed(84)
+peng_cluster <- do.call(rbind, lapply(split(peng, peng$species), function(d) {
+  d[sample(seq_len(nrow(d)), 8), , drop = FALSE]
+}))
+hc <- hclust(dist(scale(peng_cluster[, vars])), method = "complete")
+
+# Схема для PERMANOVA: центроиды и отклонения внутри групп.
+set.seed(19)
+perm_dat <- rbind(
+  data.frame(x = rnorm(12, 0, 0.52), y = rnorm(12, 0, 0.52), group = "A"),
+  data.frame(x = rnorm(12, 2.0, 0.52), y = rnorm(12, 1.0, 0.52), group = "B")
+)
+perm_cent <- aggregate(cbind(x, y) ~ group, data = perm_dat, FUN = mean)
+perm_dat$cx <- perm_cent$x[match(perm_dat$group, perm_cent$group)]
+perm_dat$cy <- perm_cent$y[match(perm_dat$group, perm_cent$group)]
+```
+
+## Одна матрица — четыре разных исследовательских вопроса
+
+::: {.columns}
+::: {.column}
+::: {.card .blue .map-card}
+### 1. Сравнить известные группы
+
+```{r permanova-scheme, fig.width=3.6, fig.height=1.75}
+ggplot(perm_dat, aes(x, y, colour = group)) +
+  geom_segment(aes(xend = cx, yend = cy), alpha = 0.45, linewidth = 0.45) +
+  geom_point(size = 1.8, alpha = 0.85) +
+  geom_segment(
+    data = perm_cent[1:2, ],
+    aes(x = x[1], xend = x[2], y = y[1], yend = y[2]),
+    inherit.aes = FALSE, colour = "#17324D", linewidth = 1.1,
+    arrow = arrow(ends = "both", length = unit(0.12, "inches"))
+  ) +
+  geom_point(data = perm_cent, size = 4, shape = 18) +
+  scale_colour_manual(values = c(A = "#0072B2", B = "#D55E00")) +
+  coord_equal() +
+  theme_void() +
+  theme(legend.position = "none")
+```
+
+**MANOVA, PERMANOVA** · между / внутри; перестановки
+:::
+
+::: {.card .green .map-card}
+### 2. Представить объекты и их различия
+
+```{r pca-umap, fig.width=3.6, fig.height=1.75}
+ggplot(ord, aes(x, y, colour = species, shape = species)) +
+  geom_point(size = 0.8, alpha = 0.75) +
+  facet_wrap(~method, scales = "free") +
+  scale_colour_manual(values = species_cols) +
+  theme_void(base_size = 12) +
+  theme(
+    strip.text = element_text(face = "bold", colour = "#17324D"),
+    legend.position = "none"
+  )
+```
+
+**PCA, PCoA/MDS, nMDS, t-SNE, UMAP** · координаты
+:::
+:::
+
+::: {.column}
+::: {.card .orange .map-card}
+### 3. Найти неизвестные подгруппы
+
+```{r dendrogram, fig.width=3.6, fig.height=1.75}
+par(mar = c(0.5, 1.5, 0.5, 0.5), family = "sans")
+plot(
+  hc, labels = peng_cluster$species, hang = -1,
+  xlab = "", sub = "", main = "", cex = 0.7,
+  axes = FALSE
+)
+```
+
+**Иерархическая кластеризация, k-means** · метки или дендрограмма
+:::
+
+::: {.card .map-card}
+### 4. Связать матрицу с внешними переменными
+::: {style="margin-top:18px; font-size:20px;"}
+Как условия среды или другие предикторы связаны со структурой данных?
+:::
+::: {style="margin-top:18px;"}
+**RDA, CCA и связанные методы**
+:::
+::: {.note style="font-size:16px !important;"}
+Эту группу методов пока подробно не рассматриваем.
+:::
+:::
+:::
+:::
+
+## Метод следует за вопросом
+
+| Исследовательский вопрос | Что получаем | Методы |
+|:---|:---|:---|
+| Различаются ли заранее заданные группы по совокупности признаков? | Тестовая статистика, $R^2$, $p$-value | MANOVA, PERMANOVA |
+| Как компактно представить объекты и их различия? | Новые координаты объектов | PCA, PCoA/MDS, nMDS, t-SNE, UMAP |
+| Есть ли среди объектов неизвестные заранее подгруппы? | Метки кластеров или дендрограмма | Иерархическая кластеризация, k-means |
+| Как внешние переменные связаны со структурой данных? | Ограниченная ординация, эффекты предикторов | RDA, CCA и связанные методы |
+
+::: {.question}
+Число столбцов само по себе не выбирает метод. Сначала формулируем, **что именно хотим узнать**.
+:::
+
+## Небольшая историческая справка: Q- и R-анализ
+
+::: {.columns}
+::: {.column}
+::: {.card .blue}
+### Q-анализ
+Сравниваем **объекты** между собой.
+Исходная матрица $n \times p$ рассматривается «по строкам».
+Типичный инструмент — расстояния или различия между объектами.
+:::
+:::
+::: {.column}
+::: {.card .orange}
+### R-анализ
+Сравниваем **признаки** между собой.
+Та же матрица рассматривается «по столбцам».
+Типичный инструмент — ковариации или корреляции между признаками.
+:::
+:::
+:::
+
+::: {.note}
+Терминология восходит к Cattell (1952) и позднее широко использовалась в экологии. Это полезное историческое различение, но для современного курса оно слишком громоздко в качестве основной карты методов.
+:::
+
+## Куда переходим дальше?
+
+Вернёмся к вопросу о заранее известных группах:
+
+::: {.question .big .center}
+Различаются ли виды пингвинов по **вектору морфологических признаков**?
+:::
+
+Следующий шаг — **MANOVA**:
+
+- что заменяет одно групповое среднее $\bar y_j$;
+- как описать изменчивость нескольких откликов одновременно;
+- что именно проверяет общий многомерный тест;
+- какие допущения стоят за стандартной процедурой.
+
+```{r manova-prepare, include=FALSE}
+# По четыре пингвина каждого вида: только для наглядной механики расчётов.
+set.seed(42)
+manova_small <- do.call(rbind, lapply(split(peng, peng$species), function(d) {
+  d[sample(seq_len(nrow(d)), 4), , drop = FALSE]
+}))
+rownames(manova_small) <- NULL
+manova_small$species <- factor(
+  manova_small$species,
+  levels = c("Adelie", "Chinstrap", "Gentoo")
+)
+
+# Координаты для одномерной схемы ANOVA.
+manova_small$x <- as.numeric(manova_small$species) +
+  rep(c(-0.15, -0.05, 0.05, 0.15), times = nlevels(manova_small$species))
+
+group_summary <- aggregate(
+  cbind(bill_length_mm, bill_depth_mm) ~ species,
+  data = manova_small,
+  FUN = mean
+)
+group_summary$x <- as.numeric(group_summary$species)
+manova_small$group_length <- group_summary$bill_length_mm[
+  match(manova_small$species, group_summary$species)
+]
+
+grand_length <- mean(manova_small$bill_length_mm)
+ss_total_y <- sum((manova_small$bill_length_mm - grand_length)^2)
+ss_within_y <- sum(
+  (manova_small$bill_length_mm - manova_small$group_length)^2
+)
+n_g <- table(manova_small$species)
+ss_between_y <- sum(
+  as.numeric(n_g) * (group_summary$bill_length_mm - grand_length)^2
+)
+
+# Матрица двух откликов, общий и групповые центроиды.
+X <- as.matrix(manova_small[, c("bill_length_mm", "bill_depth_mm")])
+g <- manova_small$species
+grand_centroid <- colMeans(X)
+grand_df <- data.frame(
+  bill_length_mm = grand_centroid[1],
+  bill_depth_mm = grand_centroid[2]
+)
+manova_small$group_depth <- group_summary$bill_depth_mm[
+  match(manova_small$species, group_summary$species)
+]
+
+# SSP-матрицы: within (E), between (H), total (T).
+E <- matrix(0, nrow = 2, ncol = 2)
+H <- matrix(0, nrow = 2, ncol = 2)
+for (lev in levels(g)) {
+  X_g <- X[g == lev, , drop = FALSE]
+  centroid_g <- colMeans(X_g)
+  residual_vectors <- sweep(X_g, 2, centroid_g)
+  E <- E + crossprod(residual_vectors)
+
+  between_vector <- centroid_g - grand_centroid
+  H <- H + nrow(X_g) * tcrossprod(between_vector)
+}
+SSP_T <- crossprod(sweep(X, 2, grand_centroid))
+wilks_manual <- det(E) / det(SSP_T)
+
+manova_fit <- manova(
+  cbind(bill_length_mm, bill_depth_mm) ~ species,
+  data = manova_small
+)
+wilks_summary <- summary(manova_fit, test = "Wilks")
+wilks_r <- wilks_summary$stats[1, "Wilks"]
+
+# Проверки выполняются при сборке слайдов.
+stopifnot(
+  abs(ss_total_y - ss_within_y - ss_between_y) < 1e-10,
+  max(abs(SSP_T - E - H)) < 1e-10,
+  abs(wilks_manual - wilks_r) < 1e-10
+)
+```
+
+## ANOVA на маленькой подвыборке: один отклик
+
+По **4 пингвина каждого вида**; отклик — длина клюва.
+
+```{r toy-anova-plot, fig.width=8.8, fig.height=3.8}
+ggplot(manova_small, aes(x = x, y = bill_length_mm)) +
+  geom_segment(
+    aes(xend = x, yend = group_length),
+    colour = "grey70", linewidth = 0.8
+  ) +
+  geom_hline(
+    yintercept = grand_length,
+    linetype = "dashed", colour = "grey35", linewidth = 0.9
+  ) +
+  geom_point(aes(colour = species), size = 4) +
+  geom_segment(
+    data = group_summary,
+    aes(x = x - 0.25, xend = x + 0.25,
+        y = bill_length_mm, yend = bill_length_mm,
+        colour = species),
+    linewidth = 1.6
+  ) +
+  annotate(
+    "text", x = 3.65, y = grand_length + 0.8,
+    label = "общее\nсреднее", colour = "grey35", size = 4.2
+  ) +
+  scale_x_continuous(
+    breaks = 1:3,
+    labels = levels(manova_small$species)
+  ) +
+  scale_colour_manual(values = species_cols) +
+  coord_cartesian(xlim = c(0.6, 3.9), clip = "off") +
+  labs(x = NULL, y = "Длина клюва, мм")
+```
+
+**Серые отрезки** — отклонения \(y_{gi}-\bar y_g\); **цветные линии** — групповые средние \(\bar y_g\); **пунктир** — общее среднее \(\bar y\).
+
+## ANOVA: изменчивость раскладывается в числа
+
+\[
+SS_{\mathrm{total}}
+=\sum_g\sum_{i=1}^{n_g}(y_{gi}-\bar y)^2,
+\qquad
+SS_{\mathrm{within}}
+=\sum_g\sum_{i=1}^{n_g}(y_{gi}-\bar y_g)^2,
+\]
+
+\[
+SS_{\mathrm{between}}
+=\sum_g n_g(\bar y_g-\bar y)^2.
+\]
+
+Получаем знакомое разложение:
+
+\[
+SS_{\mathrm{total}}=SS_{\mathrm{within}}+SS_{\mathrm{between}}.
+\]
+
+Для этих 12 пингвинов:
+
+| Компонента | Сумма квадратов |
+|:--|--:|
+| Общая, \(SS_{\mathrm{total}}\) | `r sprintf("%.2f", ss_total_y)` |
+| Внутригрупповая, \(SS_{\mathrm{within}}\) | `r sprintf("%.2f", ss_within_y)` |
+| Межгрупповая, \(SS_{\mathrm{between}}\) | `r sprintf("%.2f", ss_between_y)` |
+
+## MANOVA: общее среднее становится общим центроидом
+
+Теперь один пингвин описывается вектором
+\(\mathbf x_{gi}=(\text{длина клюва},\ \text{глубина клюва})^\top\).
+
+```{r toy-manova-centroids, fig.width=8.2, fig.height=3.9}
+ggplot(manova_small, aes(bill_length_mm, bill_depth_mm, colour = species)) +
+  geom_point(size = 4, alpha = 0.85) +
+  geom_point(data = group_summary, shape = 18, size = 7) +
+  geom_text(
+    data = group_summary, aes(label = species),
+    nudge_y = 0.65, size = 5, fontface = "bold"
+  ) +
+  geom_point(
+    data = grand_df,
+    aes(bill_length_mm, bill_depth_mm),
+    inherit.aes = FALSE,
+    shape = 4, size = 5, stroke = 1.5, colour = "black"
+  ) +
+  geom_text(
+    data = grand_df,
+    aes(bill_length_mm, bill_depth_mm, label = "общий центроид"),
+    inherit.aes = FALSE,
+    nudge_y = -0.65, size = 4.5, colour = "black"
+  ) +
+  scale_colour_manual(values = species_cols) +
+  labs(x = "Длина клюва, мм", y = "Глубина клюва, мм")
+```
+
+**Ромбы** — групповые центроиды \(\bar{\mathbf x}_g\); **крест** — общий центроид
+\(\bar{\mathbf x}=(
+`r sprintf("%.2f", grand_centroid[1])`,\ 
+`r sprintf("%.2f", grand_centroid[2])`)^\top\).
+
+## MANOVA: отклонения становятся векторами
+
+```{r toy-manova-deviations, fig.width=8.3, fig.height=4.2}
+ggplot(manova_small, aes(bill_length_mm, bill_depth_mm, colour = species)) +
+  geom_segment(
+    aes(xend = group_length, yend = group_depth),
+    colour = "grey65", linewidth = 0.8
+  ) +
+  geom_segment(
+    data = group_summary,
+    aes(xend = grand_centroid[1], yend = grand_centroid[2]),
+    linewidth = 1.1, linetype = "dashed"
+  ) +
+  geom_point(size = 3.5) +
+  geom_point(data = group_summary, shape = 18, size = 6) +
+  geom_point(
+    data = grand_df,
+    aes(bill_length_mm, bill_depth_mm),
+    inherit.aes = FALSE,
+    shape = 4, size = 5, stroke = 1.4, colour = "black"
+  ) +
+  scale_colour_manual(values = species_cols) +
+  labs(x = "Длина клюва, мм", y = "Глубина клюва, мм")
+```
+
+- **Серые отрезки — внутригрупповые отклонения:** \(\mathbf e_{gi}=\mathbf x_{gi}-\bar{\mathbf x}_g\).
+- **Цветные пунктирные — межгрупповые отклонения:** \(\mathbf h_g=\bar{\mathbf x}_g-\bar{\mathbf x}\).
+
+Каждый отрезок задаёт **два числа**: сдвиг по длине и сдвиг по глубине клюва.
+
+## Таблица данных: скаляры в ANOVA, векторы в MANOVA
+
+::: {.columns}
+::: {.column}
+**ANOVA: один отклик**
+
+| Объект | Adelie | Chinstrap | Gentoo |
+|:--:|:--:|:--:|:--:|
+| 1 | \(y_{11}\) | \(y_{21}\) | \(y_{31}\) |
+| 2 | \(y_{12}\) | \(y_{22}\) | \(y_{32}\) |
+| \(\vdots\) | \(\vdots\) | \(\vdots\) | \(\vdots\) |
+| 4 | \(y_{14}\) | \(y_{24}\) | \(y_{34}\) |
+:::
+::: {.column}
+**MANOVA: два отклика**
+
+| Объект | Adelie | Chinstrap | Gentoo |
+|:--:|:--:|:--:|:--:|
+| 1 | \(\mathbf x_{11}\) | \(\mathbf x_{21}\) | \(\mathbf x_{31}\) |
+| 2 | \(\mathbf x_{12}\) | \(\mathbf x_{22}\) | \(\mathbf x_{32}\) |
+| \(\vdots\) | \(\vdots\) | \(\vdots\) | \(\vdots\) |
+| 4 | \(\mathbf x_{14}\) | \(\mathbf x_{24}\) | \(\mathbf x_{34}\) |
+:::
+:::
+
+\[
+y_{gi}\in\mathbb R,
+\qquad
+\mathbf x_{gi}=
+\begin{pmatrix}x_{gi1}\\x_{gi2}\end{pmatrix}
+=\begin{pmatrix}\text{длина клюва}\\\text{глубина клюва}\end{pmatrix}.
+\]
+
+Здесь \(g\) — группа, \(i\) — объект внутри группы. Структура наблюдений та же, но **каждая ячейка стала вектором**.
+
+## Внешнее произведение: один вектор даёт матрицу
+
+Пусть отклонение пингвина от группового центроида составило
+\(2\) мм по длине клюва и \(1\) мм по глубине:
+
+\[
+\mathbf v=
+\begin{pmatrix}
+2\\
+1
+\end{pmatrix}.
+\]
+
+**Внешнее произведение** \(\mathbf v\mathbf v^\top\):
+
+\[
+\begin{pmatrix}
+2\\
+1
+\end{pmatrix}
+\begin{pmatrix}
+2&1
+\end{pmatrix}
+=
+\begin{pmatrix}
+2^2&2\cdot1\\
+1\cdot2&1^2
+\end{pmatrix}
+=
+\begin{pmatrix}
+4&2\\
+2&1
+\end{pmatrix}.
+\]
+
+- **Диагональ:** квадраты отклонений по каждому признаку.
+- **Вне диагонали:** произведения отклонений по разным признакам.
+- Размер результата: \(p\times p\); здесь \(2\times2\).
+
+\[
+\operatorname{tr}(\mathbf v\mathbf v^\top)
+=4+1
+=\|\mathbf v\|^2.
+\]
+
+::: {.note}
+Не путать: \(\mathbf v\mathbf v^\top\) — матрица, а \(\mathbf v^\top\mathbf v=5\) — одно число, квадрат длины вектора.
+:::
+
+## От отдельных отклонений к матрицам \(E\), \(H\) и \(T\)
+
+Для каждого вектора отклонения берём внешнее произведение. Затем **складываем полученные матрицы**.
+
+**Внутригрупповая изменчивость — \(E\), error:**
+
+\[
+E=\sum_g\sum_{i=1}^{n_g}
+(\mathbf x_{gi}-\bar{\mathbf x}_g)
+(\mathbf x_{gi}-\bar{\mathbf x}_g)^\top .
+\]
+
+**Межгрупповая изменчивость — \(H\), hypothesis:**
+
+\[
+H=\sum_g n_g
+(\bar{\mathbf x}_g-\bar{\mathbf x})
+(\bar{\mathbf x}_g-\bar{\mathbf x})^\top .
+\]
+
+**Общая изменчивость:**
+
+\[
+T=\sum_g\sum_{i=1}^{n_g}
+(\mathbf x_{gi}-\bar{\mathbf x})
+(\mathbf x_{gi}-\bar{\mathbf x})^\top
+=E+H.
+\]
+
+Все три матрицы имеют размер \(p\times p\): **признаки \(\times\) признаки**. Число суммируемых наблюдений не меняет размер результата.
+
+SSP = *sums of squares and cross products*: **суммы квадратов и произведений**.
+
+## Тот же расчёт на наших 12 пингвинах
+
+Проверка разложения:
+
+\[
+\underbrace{\begin{pmatrix}
+`r sprintf("%.3f", SSP_T[1,1])` & `r sprintf("%.3f", SSP_T[1,2])`\\
+`r sprintf("%.3f", SSP_T[2,1])` & `r sprintf("%.3f", SSP_T[2,2])`
+\end{pmatrix}}_{T}
+=
+\underbrace{\begin{pmatrix}
+`r sprintf("%.3f", E[1,1])` & `r sprintf("%.3f", E[1,2])`\\
+`r sprintf("%.3f", E[2,1])` & `r sprintf("%.3f", E[2,2])`
+\end{pmatrix}}_{E}
++
+\underbrace{\begin{pmatrix}
+`r sprintf("%.3f", H[1,1])` & `r sprintf("%.3f", H[1,2])`\\
+`r sprintf("%.3f", H[2,1])` & `r sprintf("%.3f", H[2,2])`
+\end{pmatrix}}_{H}.
+\]
+
+Это прямой многомерный аналог \(SS_{\mathrm{total}}=SS_{\mathrm{within}}+SS_{\mathrm{between}}\).
+
+## Что лежит на диагонали и вне её?
+
+Для двух откликов внутригрупповая матрица имеет вид
+
+\[
+E=
+\begin{pmatrix}
+SS_{\text{длина}} & SP_{\text{длина, глубина}}\\
+SP_{\text{длина, глубина}} & SS_{\text{глубина}}
+\end{pmatrix}
+=
+\begin{pmatrix}
+`r sprintf("%.3f", E[1,1])` & `r sprintf("%.3f", E[1,2])`\\
+`r sprintf("%.3f", E[2,1])` & `r sprintf("%.3f", E[2,2])`
+\end{pmatrix}.
+\]
+
+- \(SS\) — суммы **квадратов отклонений** по одному признаку.
+- \(SP\) — суммы **произведений отклонений** по двум признакам.
+
+След сохраняет только диагональ:
+
+\[
+\operatorname{tr}(E)
+=`r sprintf("%.2f", E[1,1])`+`r sprintf("%.2f", E[2,2])`
+=`r sprintf("%.2f", sum(diag(E)))`
+=\sum_g\sum_i\left\|\mathbf x_{gi}-\bar{\mathbf x}_g\right\|^2.
+\]
+
+Это **сумма квадратов евклидовых расстояний** наблюдений до своих групповых центроидов.
+
+Но вся матрица \(E\) содержит больше информации: внедиагональные элементы показывают, **насколько согласованно отклоняются признаки**.
+
+## Почему в лямбде Уилкса используются определители?
+
+Для матрицы \(2\times2\)
+
+\[
+E=
+\begin{pmatrix}
+a&c\\
+c&b
+\end{pmatrix},
+\qquad
+\det(E)=ab-c^2.
+\]
+
+**След** \(a+b\) складывает изменчивость по координатам.  
+**Определитель** дополнительно учитывает внедиагональный элемент \(c\), то есть форму совместного рассеивания.
+
+В случае одного отклика всё становится совсем знакомым:
+
+\[
+\det(E)=SS_{\mathrm{within}},\qquad
+\det(T)=SS_{\mathrm{total}},
+\]
+
+\[
+\Lambda
+=\frac{SS_{\mathrm{within}}}{SS_{\mathrm{total}}}
+=1-R^2.
+\]
+
+В многомерном случае определитель можно интуитивно понимать как меру **обобщённого объёма рассеивания**.
+
+::: {.question}
+Лямбда Уилкса сравнивает многомерный разброс **внутри групп** с **общим** разбросом — с учётом совместной изменчивости признаков.
+:::
+
+## Лямбда Уилкса: сравниваем within с total
+
+Один из способов свести две матрицы к одному критерию:
+
+\[
+\Lambda=\frac{\det(E)}{\det(T)}
+=\frac{\det(E)}{\det(E+H)}.
+\]
+
+Для игрушечной подвыборки:
+
+\[
+\Lambda=
+\frac{`r sprintf("%.2f", det(E))`}{`r sprintf("%.2f", det(SSP_T))`}
+=`r sprintf("%.4f", wilks_manual)`.
+\]
+
+- \(\Lambda\) ближе к 1: внутригрупповая изменчивость составляет почти всю общую.
+- Меньшая \(\Lambda\): межгрупповая составляющая относительно велика.
+- Для p-value R преобразует \(\Lambda\) в приближённый F-критерий, а не сравнивает её с универсальным порогом.
+
+Wilks выбран здесь из-за наглядности. Это **не единственный критерий**: существуют также Pillai, Hotelling–Lawley и Roy.
+
+## Лямбда Уилкса в R
+
+```{r wilks-in-r, echo=TRUE}
+manova_fit <- manova(
+  cbind(bill_length_mm, bill_depth_mm) ~ species,
+  data = manova_small
+)
+summary(manova_fit, test = "Wilks")
+```
+
+Значение \(\Lambda=`r sprintf("%.4f", wilks_r)`\) совпадает с ручным расчётом \(\det(E)/\det(T)\). Остальные столбцы показывают приближённый F-критерий, степени свободы и p-value.
+
+## Допущения MANOVA: что нужно для стандартного теста
+
+::: {.columns}
+::: {.column}
+### Основные допущения
+
+1. **Независимость наблюдений.**  
+   Отклик одного объекта не должен зависеть от откликов других объектов после учёта модели.
+
+2. **Многомерная нормальность остатков.**  
+   Векторы остатков имеют многомерное нормальное распределение. Эквивалентно: векторы откликов нормальны **внутри каждой группы**.
+
+3. **Общая ковариационная матрица групп.**  
+   \[
+   \Sigma_1=\Sigma_2=\cdots=\Sigma_g=\Sigma.
+   \]
+   Совпадать должны не только дисперсии отдельных откликов, но и ковариации между ними.
+:::
+
+::: {.column}
+### Модель и качество данных
+
+4. **Правильно заданная модель.**  
+   Учтены нужные факторы и, если это следует из дизайна, их взаимодействия.
+
+5. **Нет чрезмерного влияния отдельных наблюдений.**  
+   Экстремальные многомерные выбросы могут сильно изменить центроиды и SSP-матрицы.
+
+6. **Достаточно наблюдений и полный ранг \(E\).**  
+   Ковариационную структуру \(p\) откликов нужно уметь оценить по остаткам. В однофакторной модели минимально требуется \(n-g\geq p\); практически нужен заметный запас.
+:::
+:::
+
+::: {.question style="font-size:23px;"}
+Многомерная нормальность нужна для обоснования **стандартных параметрических p-value**. Центроиды, \(E\), \(H\), \(T\) и даже \(\Lambda\) вычислить можно и без неё, но обычная теория критерия тогда уже не гарантирована.
+:::
+
+::: {.note}
+Нормальности каждого отклика по отдельности недостаточно: многомерная нормальность описывает ещё и их совместное распределение. При заметно неравных ковариационных матрицах особенно осторожны с неравными размерами групп.
+:::
+
+## ANOVA и MANOVA: одна логика, разная размерность отклика
+
+::: {.map-table}
+| | **ANOVA** | **MANOVA** |
+|:---|:---|:---|
+| **Что является откликом?** | Один числовой признак \(y\) | Несколько числовых признаков \(\mathbf x=(x_1,\ldots,x_p)^\top\), рассматриваемых совместно |
+| **Сколько факторов возможно?** | Один или несколько; возможны взаимодействия | Один или несколько; возможны взаимодействия |
+| **Что описывает группу?** | Групповое среднее \(\bar y_g\) | Групповой центроид \(\bar{\mathbf x}_g\) |
+| **Нулевая гипотеза** | \(\mu_1=\cdots=\mu_g\): равны групповые средние | \(\boldsymbol\mu_1=\cdots=\boldsymbol\mu_g\): совпадают групповые центроиды |
+| **Что раскладываем?** | Скалярные суммы квадратов: \(SS_{\mathrm{total}}=SS_{\mathrm{within}}+SS_{\mathrm{between}}\) | SSP-матрицы: \(T=E+H\) |
+| **Размерность разложения** | Каждая \(SS\) — одно число | \(E,H,T\) — матрицы \(p\times p\) |
+| **Что дополнительно учитываем?** | Разброс одного признака | Разброс каждого признака **и ковариации между признаками** |
+| **Ведущая статистика** | \(F=\dfrac{SS_{\mathrm{between}}/df_{\mathrm{between}}}{SS_{\mathrm{within}}/df_{\mathrm{within}}}\) | Например, Wilks: \(\Lambda=\dfrac{\det(E)}{\det(T)}\); также Pillai, Hotelling–Lawley и Roy |
+| **Что означает значимый тест?** | Хотя бы одно групповое среднее отличается | Хотя бы один центроид отличается — по отдельным координатам или их сочетанию |
+:::
+:::
+
+::: {.question style="font-size:24px;"}
+**MANOVA \(\neq\) многофакторная ANOVA.** ANOVA обобщает сравнение средних на несколько факторов. MANOVA обобщает анализ изменчивости на несколько **откликов одновременно**.
+:::
+
+::: {.note}
+Общий значимый тест сам по себе не показывает, какие именно группы различаются. В MANOVA он дополнительно не показывает, какие признаки или их сочетания внесли основной вклад.
+:::
+
+```{r distance-block-prepare, include=FALSE}
+data(dune, package = "vegan")
+data(dune.env, package = "vegan")
+
+dune_mat <- as.matrix(dune)
+dune_zero_share <- mean(dune_mat == 0)
+
+# Длинный формат для тепловой карты «участки × виды».
+dune_long <- expand.grid(
+  site = factor(
+    rownames(dune_mat),
+    levels = rev(rownames(dune_mat))
+  ),
+  species = factor(
+    colnames(dune_mat),
+    levels = colnames(dune_mat)
+  )
+)
+dune_long$cover <- as.vector(t(dune_mat))
+
+# Частота встречаемости видов.
+dune_occ <- data.frame(
+  n_sites = as.integer(colSums(dune_mat > 0))
+)
+
+# Попытка обычной MANOVA.
+dune_fit <- manova(
+  dune_mat ~ Management,
+  data = dune.env
+)
+dune_residual_rank <- qr(dune_fit$residuals)$rank
+
+dune_manova_error <- tryCatch(
+  {
+    summary(dune_fit, test = "Wilks")
+    NULL
+  },
+  error = function(e) conditionMessage(e)
+)
+
+# Пример, в котором евклидово расстояние ставит ближе
+# участок без общих видов.
+problem <- rbind(
+  A = c(1, 0, 0),
+  B = c(9, 0, 0),
+  C = c(0, 1, 0)
+)
+colnames(problem) <- paste("Вид", 1:3)
+
+problem_long <- data.frame(
+  site = factor(
+    rep(rownames(problem), each = ncol(problem)),
+    levels = c("C", "B", "A")
+  ),
+  species = factor(
+    rep(colnames(problem), times = nrow(problem)),
+    levels = colnames(problem)
+  ),
+  value = as.vector(t(problem))
+)
+
+# Точки для геометрических схем.
+metric_points <- data.frame(
+  x = c(1, 4),
+  y = c(1, 4),
+  label = c("A", "B")
+)
+
+plot_euclidean <- function() {
+  ggplot(metric_points, aes(x, y)) +
+    geom_segment(
+      aes(x = 1, y = 1, xend = 4, yend = 4),
+      inherit.aes = FALSE,
+      colour = "#2A7F86",
+      linewidth = 1.5
+    ) +
+    geom_segment(
+      aes(x = 1, y = 1, xend = 4, yend = 1),
+      inherit.aes = FALSE,
+      colour = "grey65",
+      linetype = "dashed",
+      linewidth = 0.9
+    ) +
+    geom_segment(
+      aes(x = 4, y = 1, xend = 4, yend = 4),
+      inherit.aes = FALSE,
+      colour = "grey65",
+      linetype = "dashed",
+      linewidth = 0.9
+    ) +
+    geom_point(size = 5, colour = "#17324D") +
+    geom_text(
+      aes(label = label),
+      nudge_x = -0.18,
+      nudge_y = 0.18,
+      size = 5,
+      fontface = "bold"
+    ) +
+    annotate(
+      "text",
+      x = 2.45,
+      y = 2.18,
+      label = "dE = sqrt(18) = 4.24",
+      colour = "#2A7F86",
+      size = 4.5
+    ) +
+    annotate("text", x = 2.5, y = 0.72, label = "3", size = 4.5) +
+    annotate("text", x = 4.25, y = 2.5, label = "3", size = 4.5) +
+    coord_equal(xlim = c(0.4, 4.7), ylim = c(0.4, 4.7)) +
+    labs(title = "Кратчайшая прямая между точками") +
+    theme_void(base_size = 14) +
+    theme(plot.title = element_text(face = "bold"))
+}
+
+plot_manhattan <- function() {
+  ggplot(metric_points, aes(x, y)) +
+    geom_segment(
+      aes(x = 1, y = 1, xend = 4, yend = 4),
+      inherit.aes = FALSE,
+      colour = "grey75",
+      linetype = "dashed",
+      linewidth = 0.9
+    ) +
+    geom_segment(
+      aes(x = 1, y = 1, xend = 4, yend = 1),
+      inherit.aes = FALSE,
+      colour = "#D55E00",
+      linewidth = 1.5
+    ) +
+    geom_segment(
+      aes(x = 4, y = 1, xend = 4, yend = 4),
+      inherit.aes = FALSE,
+      colour = "#D55E00",
+      linewidth = 1.5
+    ) +
+    geom_point(size = 5, colour = "#17324D") +
+    geom_text(
+      aes(label = label),
+      nudge_x = -0.18,
+      nudge_y = 0.18,
+      size = 5,
+      fontface = "bold"
+    ) +
+    annotate(
+      "text",
+      x = 2.5,
+      y = 0.72,
+      label = "3",
+      colour = "#D55E00",
+      size = 4.5
+    ) +
+    annotate(
+      "text",
+      x = 4.25,
+      y = 2.5,
+      label = "3",
+      colour = "#D55E00",
+      size = 4.5
+    ) +
+    annotate(
+      "text",
+      x = 2.55,
+      y = 2.2,
+      label = "dM = 3 + 3 = 6",
+      colour = "#D55E00",
+      size = 4.5
+    ) +
+    coord_equal(xlim = c(0.4, 4.7), ylim = c(0.4, 4.7)) +
+    labs(title = "Движение только по координатным осям") +
+    theme_void(base_size = 14) +
+    theme(plot.title = element_text(face = "bold"))
+}
+
+# Количественный пример для Bray–Curtis.
+bray_pair <- rbind(
+  A = c(1, 0, 2, 0),
+  B = c(9, 0, 1, 0)
+)
+colnames(bray_pair) <- paste("Вид", 1:4)
+
+bray_long <- data.frame(
+  species = factor(
+    rep(colnames(bray_pair), times = nrow(bray_pair)),
+    levels = colnames(bray_pair)
+  ),
+  site = rep(rownames(bray_pair), each = ncol(bray_pair)),
+  value = as.vector(t(bray_pair))
+)
+
+# Бинарный пример: a = 1, b = 1, c = 1, d = 2.
+binary_pair <- rbind(
+  A = c(1, 1, 0, 0, 0),
+  B = c(1, 0, 1, 0, 0)
+)
+colnames(binary_pair) <- paste("Вид", 1:5)
+
+binary_status <- c("a", "b", "c", "d", "d")
+
+binary_long <- data.frame(
+  species = factor(
+    rep(colnames(binary_pair), times = 2),
+    levels = colnames(binary_pair)
+  ),
+  site = rep(c("A", "B"), each = ncol(binary_pair)),
+  value = as.vector(t(binary_pair)),
+  status = rep(binary_status, times = 2)
+)
+binary_long$y <- ifelse(binary_long$site == "A", 2, 1)
+
+binary_header <- data.frame(
+  species = factor(colnames(binary_pair), levels = colnames(binary_pair)),
+  y = 2.67,
+  status = binary_status,
+  label = c(
+    "a\nоба",
+    "b\nтолько A",
+    "c\nтолько B",
+    "d\nникто",
+    "d\nникто"
+  )
+)
+
+plot_binary <- function(include_d = FALSE, title = NULL) {
+  dat <- binary_long
+  header <- binary_header
+
+  dat$used <- include_d | dat$status != "d"
+  header$used <- include_d | header$status != "d"
+
+  ggplot(dat, aes(species, y, fill = factor(value))) +
+    geom_tile(
+      aes(alpha = used),
+      width = 0.88,
+      height = 0.78,
+      colour = "white",
+      linewidth = 1.2
+    ) +
+    geom_text(
+      aes(label = value, colour = factor(value), alpha = used),
+      size = 5,
+      fontface = "bold"
+    ) +
+    geom_text(
+      data = header,
+      aes(x = species, y = y, label = label, alpha = used),
+      inherit.aes = FALSE,
+      size = 3.4,
+      lineheight = 0.95
+    ) +
+    scale_fill_manual(
+      values = c("0" = "#E5E7EB", "1" = "#2A7F86"),
+      guide = "none"
+    ) +
+    scale_colour_manual(
+      values = c("0" = "#24313D", "1" = "white"),
+      guide = "none"
+    ) +
+    scale_alpha_manual(
+      values = c("TRUE" = 1, "FALSE" = 0.20),
+      guide = "none"
+    ) +
+    scale_y_continuous(breaks = c(1, 2), labels = c("B", "A")) +
+    coord_cartesian(ylim = c(0.45, 3.05), clip = "off") +
+    labs(title = title, x = NULL, y = NULL) +
+    theme_void(base_size = 13) +
+    theme(
+      axis.text.x = element_text(colour = "#24313D"),
+      axis.text.y = element_text(colour = "#24313D", size = 14),
+      plot.title = element_text(face = "bold")
+    )
+}
+```
+
+## Данные `dune`: растительность дюнных лугов Нидерландов
+
+::: {.columns}
+::: {.column}
+### Где что находится?
+
+**`vegan::dune`**
+
+- 20 участков \(\times\) 30 видов растений;
+- строка — участок;
+- столбец — вид;
+- ячейка — класс покрытия вида;
+- \(0\) — вид на участке не обнаружен.
+
+**`vegan::dune.env`**
+
+- те же 20 участков;
+- условия среды и хозяйствования;
+- `Management` — четыре режима управления: `BF`, `HF`, `NM`, `SF`.
+:::
+
+::: {.column}
+### Откуда данные?
+
+Jongman, ter Braak и van Tongeren (1987), *Data Analysis in Community and Landscape Ecology*.
+
+Это классический небольшой пример для анализа растительных сообществ.
+
+**Почему он нам подходит?**
+
+- много нулей;
+- много признаков при малом числе объектов;
+- есть заранее заданная группировка участков;
+- возникает содержательный вопрос о различии **сообществ**, а не отдельных средних.
+:::
+:::
+
+::: {.question}
+**Исследовательский вопрос:** различаются ли растительные сообщества участков под четырьмя режимами управления — по присутствию видов и их покрытию?
+:::
+
+## Как выглядит матрица сообществ?
+
+Нули занимают `r sprintf("%.0f", 100 * dune_zero_share)`% ячеек. Каждый участок описывается вектором из 30 значений.
+
+::: {.columns}
+::: {.column}
+```{r dune-distance-heatmap, fig.width=4.4, fig.height=3.2}
+ggplot(dune_long, aes(species, site, fill = cover)) +
+  geom_tile() +
+  scale_fill_gradient(low = "white", high = "#2A7F86") +
+  labs(
+    title = "Белые клетки — нули",
+    x = "30 видов",
+    y = "20 участков",
+    fill = "Класс\nпокрытия"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    axis.text.y = element_text(size = 6),
+    panel.grid = element_blank(),
+    legend.position = "right"
+  )
+```
+:::
+
+::: {.column}
+```{r dune-distance-occupancy, fig.width=4.4, fig.height=3.2}
+ggplot(dune_occ, aes(n_sites)) +
+  geom_histogram(
+    binwidth = 1,
+    boundary = 0,
+    closed = "right",
+    fill = "#2A7F86",
+    colour = "white",
+    linewidth = 0.5
+  ) +
+  scale_x_continuous(breaks = seq(0, 20, 2)) +
+  labs(
+    title = "На скольких участках встречен вид?",
+    x = "Число участков с ненулевым покрытием",
+    y = "Число видов"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+```
+:::
+:::
+
+::: {.question}
+Единица анализа здесь — **весь вектор видового состава участка**. Но как задать различие между двумя такими векторами?
+:::
+
+## Первая проблема: обычная MANOVA не вычисляется
+
+```{r dune-distance-manova, echo=TRUE, eval=FALSE}
+dune_fit <- manova(
+  dune_mat ~ Management,
+  data = dune.env
+)
+
+summary(dune_fit, test = "Wilks")
+```
+
+**Сообщение R при сборке:** `r dune_manova_error`
+
+Для четырёх групп:
+
+\[
+\nu_E=n-g=20-4=16,
+\qquad p=30.
+\]
+
+Матрица \(E\) имеет размер \(30\times30\), но
+
+\[
+\operatorname{rank}(E)\leq16<30.
+\]
+
+Полную ковариационную структуру 30 откликов по 16 остаточным степеням свободы оценить нельзя.
+
+::: {.note}
+Это алгебраическая проблема размерности, а не результат «различий нет». Но даже при большом числе участков останется второй вопрос: подходит ли евклидова геометрия для сравнения видового состава?
+:::
+
+## Вторая проблема: Евклид отвечает не на тот вопрос
+
+::: {.columns}
+::: {.column}
+```{r euclidean-problem, fig.width=4.5, fig.height=3.1}
+ggplot(problem_long, aes(species, site, fill = value)) +
+  geom_tile(colour = "white", linewidth = 1.2) +
+  geom_text(aes(label = value), size = 5, fontface = "bold") +
+  scale_fill_gradient(
+    low = "white",
+    high = "#2A7F86",
+    limits = c(0, 9),
+    guide = "none"
+  ) +
+  labs(
+    title = "Покрытие видов на трёх участках",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+```
+:::
+
+::: {.column}
+**\(A\) и \(B\):** один и тот же вид, но сильно различается покрытие.
+
+**\(A\) и \(C\):** общих присутствующих видов нет.
+
+Евклидово расстояние:
+
+\[
+d_E(A,B)=|1-9|=8,
+\]
+
+\[
+d_E(A,C)=\sqrt{(1-0)^2+(0-1)^2}
+=\sqrt2\approx1.41.
+\]
+
+Получается:
+
+\[
+\boxed{d_E(A,C)<d_E(A,B)}
+\]
+:::
+:::
+
+Евклид считает \(A\) и \(C\) **ближе**, хотя у них нет общих видов. Арифметика верна: измеряется длина в координатном пространстве покрытий. Но она не совпадает с нашим представлением о различии видового состава.
+
+## Что такое расстояние — и что не является метрикой?
+
+::: {.columns}
+::: {.column}
+Формально **метрика** \(d(x,y)\) должна обладать четырьмя свойствами:
+
+1. **Неотрицательность:** \(d(x,y)\geq0\).
+2. **Тождество:** \(d(x,y)=0\iff x=y\).
+3. **Симметрия:** \(d(x,y)=d(y,x)\).
+4. **Неравенство треугольника:**
+   \[
+   d(x,z)\leq d(x,y)+d(y,z).
+   \]
+
+Путь через промежуточную точку не может быть короче прямого пути.
+:::
+
+::: {.column}
+```{r metric-triangle, fig.width=4.4, fig.height=2.8}
+triangle_df <- data.frame(
+  x = c(0, 2, 3),
+  y = c(0, 2.4, 0),
+  label = c("x", "y", "z")
+)
+
+ggplot(triangle_df, aes(x, y)) +
+  geom_polygon(
+    fill = "#E8F2F2",
+    colour = "#2A7F86",
+    linewidth = 1.2
+  ) +
+  geom_point(size = 4, colour = "#17324D") +
+  geom_text(
+    aes(label = label),
+    nudge_y = 0.22,
+    size = 5,
+    fontface = "bold"
+  ) +
+  annotate("text", x = 0.75, y = 1.35, label = "d(x, y)") +
+  annotate("text", x = 2.75, y = 1.35, label = "d(y, z)") +
+  annotate("text", x = 1.5, y = -0.28, label = "d(x, z)") +
+  coord_equal(ylim = c(-0.55, 2.9)) +
+  theme_void()
+```
+:::
+:::
+
+**Не всякое число, описывающее сходство или различие, является метрикой:**
+
+- индекс сходства Жаккара \(S_J\) — не расстояние: при полном совпадении \(S_J=1\);
+- квадрат евклидова расстояния не удовлетворяет неравенству треугольника;
+- Bray–Curtis и Sørensen — полезные меры различия, но в общем случае **семиметрики**.
+
+::: {.note}
+В прикладных пакетах слово `distance` нередко используют шире: для расстояний, диссимилярити и семиметрик.
+:::
+
+## Евклидово расстояние
+
+::: {.columns}
+::: {.column}
+**Для каких данных?**  
+Числовые признаки, преимущественно непрерывные; желательно привести их к сопоставимому масштабу.
+
+**Метрика ли?**  
+**Да.** Выполнены все четыре свойства.
+
+**Что измеряет?**  
+Длину кратчайшей прямой между объектами в пространстве признаков.
+
+\[
+d_E(i,j)=
+\sqrt{\sum_{k=1}^{p}(x_{ik}-x_{jk})^2}.
+\]
+:::
+
+::: {.column}
+```{r euclidean-metric-plot, fig.width=4.5, fig.height=3.25}
+plot_euclidean()
+```
+:::
+:::
+
+**Расшифровка формулы:**
+
+- \(x_{ik}-x_{jk}\) — различие объектов по признаку \(k\);
+- квадрат убирает знак и усиливает большие различия;
+- сумма объединяет вклады всех признаков;
+- корень возвращает результат к исходным единицам измерения.
+
+::: {.note}
+Для видового состава большие различия покрытия могут доминировать. Общий ноль по виду добавляет \(0\), но задача не решается простым переходом к другой геометрической линии.
+:::
+
+## Манхэттенское расстояние
+
+::: {.columns}
+::: {.column}
+**Для каких данных?**  
+Числовые признаки в сопоставимом масштабе; полезно, когда нежелательно дополнительно усиливать большие отклонения квадратом.
+
+**Метрика ли?**  
+**Да.**
+
+**Что измеряет?**  
+Сумму абсолютных различий по всем координатам — путь «по кварталам».
+
+\[
+d_M(i,j)=
+\sum_{k=1}^{p}|x_{ik}-x_{jk}|.
+\]
+:::
+
+::: {.column}
+```{r manhattan-metric-plot, fig.width=4.5, fig.height=3.25}
+plot_manhattan()
+```
+:::
+:::
+
+**Расшифровка формулы:**
+
+- берём модуль различия по каждому признаку;
+- складываем модули без возведения в квадрат;
+- один большой выброс обычно влияет слабее, чем в евклидовом расстоянии.
+
+Для примера \(A=(1,0,0)\), \(B=(9,0,0)\), \(C=(0,1,0)\):
+
+\[
+d_M(A,B)=8,\qquad d_M(A,C)=2.
+\]
+
+::: {.note}
+Манхэттен смягчает влияние квадратов, но **не решает экологическую проблему**: участок без общих видов по-прежнему оказывается ближе.
+:::
+
+## Bray–Curtis: различие количественного состава
+
+::: {.columns}
+::: {.column}
+**Для каких данных?**  
+Неотрицательные количественные значения: численности, обилия, биомасса, покрытие.
+
+**Метрика ли?**  
+В общем случае **нет**: возможно нарушение неравенства треугольника. Это семиметрика.
+
+\[
+d_{BC}(i,j)=
+\frac{\sum_k|x_{ik}-x_{jk}|}
+{\sum_k(x_{ik}+x_{jk})}.
+\]
+
+**Диапазон для неотрицательных данных:**  
+от \(0\) до \(1\).
+:::
+
+::: {.column}
+```{r bray-curtis-plot, fig.width=4.6, fig.height=3.0}
+ggplot(
+  bray_long,
+  aes(species, value, fill = site)
+) +
+  geom_col(
+    position = position_dodge(width = 0.75),
+    width = 0.68
+  ) +
+  geom_text(
+    aes(label = value),
+    position = position_dodge(width = 0.75),
+    vjust = -0.35,
+    size = 4
+  ) +
+  scale_fill_manual(
+    values = c(A = "#0072B2", B = "#D55E00")
+  ) +
+  expand_limits(y = 10) +
+  labs(
+    title = "Различия по каждому виду",
+    x = NULL,
+    y = "Покрытие",
+    fill = "Участок"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    panel.grid.minor = element_blank(),
+    legend.position = "top"
+  )
+```
+:::
+:::
+
+**Расшифровка на рисунке:**
+
+\[
+\text{числитель}
+=|1-9|+0+|2-1|+0=9,
+\]
+
+\[
+\text{знаменатель}
+=(1+9)+(0+0)+(2+1)+(0+0)=13,
+\qquad
+d_{BC}=\frac9{13}\approx0.692.
+\]
+
+Числитель — несовпавшая часть покрытия; знаменатель — всё наблюдённое покрытие на двух участках. **Общие нули не влияют на результат.**
+
+## Бинарные данные и расстояние Жаккара
+
+::: {.columns}
+::: {.column}
+Для двух объектов разбиваем признаки на четыре класса:
+
+| | \(B=1\) | \(B=0\) |
+|:--:|:--:|:--:|
+| **\(A=1\)** | \(a\): присутствует у обоих | \(b\): только у \(A\) |
+| **\(A=0\)** | \(c\): только у \(B\) | \(d\): отсутствует у обоих |
+
+**Для каких данных?**  
+Присутствие/отсутствие: виды, гены, симптомы, любые бинарные признаки.
+
+**Метрика ли?**  
+**Расстояние Жаккара — да.** Индекс сходства Жаккара — нет.
+
+\[
+S_J=\frac{a}{a+b+c},
+\qquad
+d_J=1-S_J
+=\frac{b+c}{a+b+c}.
+\]
+:::
+
+::: {.column}
+```{r jaccard-binary-plot, fig.width=4.6, fig.height=3.0}
+plot_binary(
+  include_d = FALSE,
+  title = "В расчёте a, b и c; общие нули d выключены"
+)
+```
+:::
+:::
+
+**Расшифровка:** числитель — несовпадающие присутствия; знаменатель — все признаки, присутствующие хотя бы у одного объекта.
+
+На рисунке \(a=1,\ b=1,\ c=1,\ d=2\):
+
+\[
+S_J=\frac13,\qquad
+\boxed{d_J=1-\frac13=\frac23\approx0.667}.
+\]
+
+Общие отсутствия \(d\) не считаются доказательством сходства.
+
+## Sørensen–Dice: сильнее весим общие присутствия
+
+::: {.columns}
+::: {.column}
+**Для каких данных?**  
+Бинарные признаки, особенно присутствие/отсутствие видов.
+
+**Метрика ли?**  
+В общем случае **нет**: это семиметрика, возможно нарушение неравенства треугольника.
+
+**Чем отличается от Жаккара?**  
+Общее присутствие \(a\) получает двойной вес.
+
+\[
+S_S=\frac{2a}{2a+b+c},
+\]
+
+\[
+d_S=1-S_S
+=\frac{b+c}{2a+b+c}.
+\]
+:::
+
+::: {.column}
+```{r sorensen-binary-plot, fig.width=4.6, fig.height=3.0}
+plot_binary(
+  include_d = FALSE,
+  title = "a учитывается дважды; d по-прежнему выключено"
+)
+```
+:::
+:::
+
+**Расшифровка:**
+
+- \(b+c\) — признаки, присутствующие только у одного объекта;
+- \(2a+b+c\) — суммарное число присутствий в двух объектах;
+- общие отсутствия \(d\) не участвуют.
+
+Для того же рисунка:
+
+\[
+\boxed{
+d_S=\frac{1+1}{2\cdot1+1+1}
+=\frac24=0.5
+}
+\]
+
+При бинаризации данных **Bray–Curtis совпадает с диссимилярити Sørensen**. В `vegan` это `vegdist(x, method = "bray", binary = TRUE)`.
+
+## Simple matching: когда общие нули тоже важны
+
+::: {.columns}
+::: {.column}
+**Для каких данных?**  
+Бинарные признаки, когда совпадения \(0\!-\!0\) содержательно важны так же, как \(1\!-\!1\).
+
+**Метрика ли?**  
+**Да.** Это нормированное расстояние Хэмминга для бинарных векторов фиксированной длины.
+
+\[
+d_{SM}
+=\frac{b+c}{a+b+c+d}.
+\]
+:::
+
+::: {.column}
+```{r simple-matching-binary-plot, fig.width=4.6, fig.height=3.0}
+plot_binary(
+  include_d = TRUE,
+  title = "Теперь общие нули d тоже входят в знаменатель"
+)
+```
+:::
+:::
+
+**Расшифровка:**
+
+- \(b+c\) — число несовпадающих позиций;
+- \(a+b+c+d\) — общее число сравниваемых признаков;
+- совпадения \(1\!-\!1\) и \(0\!-\!0\) одинаково входят в общий знаменатель.
+
+Для того же рисунка:
+
+\[
+\boxed{
+d_{SM}=\frac{1+1}{1+1+1+2}
+=\frac25=0.4
+}
+\]
+
+::: {.note}
+В экологии общие нули часто не хотят считать сходством: вид может отсутствовать на двух участках по совершенно разным причинам. Но в других задачах совпадение \(0\!-\!0\) может быть важным.
+:::
+
+## Как выбрать различие для нашего вопроса?
+
+::: {.map-table}
+| Мера | Тип данных | Общие нули | Метрика? | Основной смысл |
+|:---|:---|:---|:---|:---|
+| **Euclidean** | Числовые признаки | Добавляют нулевой вклад | Да | Длина прямой в пространстве признаков |
+| **Manhattan** | Числовые признаки | Добавляют нулевой вклад | Да | Сумма абсолютных различий по осям |
+| **Bray–Curtis** | Обилие, численность, покрытие | Не учитывает | Нет, семиметрика | Несовпавшая доля количественного состава |
+| **Jaccard** | Присутствие/отсутствие | Не учитывает | Да | Доля несовпадений среди встреченных признаков |
+| **Sørensen–Dice** | Присутствие/отсутствие | Не учитывает | Нет, семиметрика | Несовпадение при двойном весе общих присутствий |
+| **Simple matching** | Бинарные признаки | Учитывает как сходство | Да | Доля несовпадающих позиций среди всех |
+:::
+:::
+
+**Для `dune`:**
+
+- сохраняем классы покрытия \(\rightarrow\) естественный кандидат **Bray–Curtis**;
+- оставляем только присутствие/отсутствие \(\rightarrow\) **Jaccard** или **Sørensen**;
+- евклидово и манхэттенское расстояния вычислить можно, но они отвечают на другой содержательный вопрос.
+
+\[
+\boxed{
+X:\ 20\times30
+\quad\xrightarrow{\text{выбранная мера различия}}\quad
+D:\ 20\times20
+}
+\]
+
+::: {.question}
+Теперь различие каждой пары участков задано осмысленно. Следующая задача — использовать матрицу \(D\) для проверки групповых различий.
+:::
+
+```{r permanova-prepare, include=FALSE}
+# Игрушечный пример: две группы по четыре объекта.
+perma_xy <- rbind(
+  data.frame(
+    x = c(0, 0.5, 0.2, 0.7),
+    y = c(0, 0.1, 0.6, 0.5),
+    group = "A"
+  ),
+  data.frame(
+    x = c(0, 0.5, 0.2, 0.7) + 1.5,
+    y = c(0, 0.1, 0.6, 0.5) + 1.0,
+    group = "B"
+  )
+)
+perma_xy$group <- factor(perma_xy$group, levels = c("A", "B"))
+perma_n <- nrow(perma_xy)
+perma_group_cols <- c(A = "#0072B2", B = "#D55E00")
+
+perma_centroids <- aggregate(
+  cbind(x, y) ~ group,
+  data = perma_xy,
+  FUN = mean
+)
+perma_means <- aggregate(
+  y ~ group,
+  data = perma_xy,
+  FUN = mean
+)
+
+# Все неупорядоченные пары объектов.
+perma_pairs <- expand.grid(
+  i = seq_len(perma_n),
+  j = seq_len(perma_n)
+)
+perma_pairs <- perma_pairs[perma_pairs$i < perma_pairs$j, ]
+
+perma_pairs$x <- perma_xy$x[perma_pairs$i]
+perma_pairs$y <- perma_xy$y[perma_pairs$i]
+perma_pairs$xend <- perma_xy$x[perma_pairs$j]
+perma_pairs$yend <- perma_xy$y[perma_pairs$j]
+
+perma_pairs$group_i <- perma_xy$group[perma_pairs$i]
+perma_pairs$group_j <- perma_xy$group[perma_pairs$j]
+perma_pairs$type <- ifelse(
+  perma_pairs$group_i == perma_pairs$group_j,
+  paste("Внутри", perma_pairs$group_i),
+  "Между A и B"
+)
+
+plot_perma_pairs <- function(mode = c("within", "between")) {
+  mode <- match.arg(mode)
+
+  selected <- if (mode == "within") {
+    perma_pairs[perma_pairs$type != "Между A и B", ]
+  } else {
+    perma_pairs[perma_pairs$type == "Между A и B", ]
+  }
+
+  plot_title <- if (mode == "within") {
+    "Только внутригрупповые пары"
+  } else {
+    "Все пары «один объект в A, другой в B»"
+  }
+
+  ggplot() +
+    geom_segment(
+      data = selected,
+      aes(x = x, y = y, xend = xend, yend = yend, colour = type),
+      linewidth = 0.75,
+      alpha = 0.75
+    ) +
+    geom_point(
+      data = perma_xy,
+      aes(x = x, y = y, fill = group),
+      inherit.aes = FALSE,
+      shape = 21,
+      size = 4,
+      colour = "white",
+      stroke = 1
+    ) +
+    annotate(
+      "text",
+      x = perma_centroids$x,
+      y = perma_centroids$y - 0.32,
+      label = perma_centroids$group,
+      fontface = "bold",
+      size = 5
+    ) +
+    scale_colour_manual(
+      values = c(
+        "Внутри A" = "#0072B2",
+        "Внутри B" = "#D55E00",
+        "Между A и B" = "#6B7280"
+      ),
+      guide = "none"
+    ) +
+    scale_fill_manual(values = perma_group_cols, guide = "none") +
+    coord_equal(
+      xlim = c(-0.4, 3.6),
+      ylim = c(-0.55, 3.0),
+      clip = "off"
+    ) +
+    labs(title = plot_title) +
+    theme_void(base_size = 13) +
+    theme(plot.title = element_text(face = "bold"))
+}
+
+# Разложение по матрице попарных расстояний.
+permanova_components <- function(D, group) {
+  group <- factor(group)
+  n <- length(group)
+  k <- nlevels(group)
+
+  SS_T <- sum(D[upper.tri(D)]^2) / n
+
+  SS_W <- 0
+  for (lev in levels(group)) {
+    idx <- which(group == lev)
+    D_g <- D[idx, idx, drop = FALSE]
+    SS_W <- SS_W +
+      sum(D_g[upper.tri(D_g)]^2) / length(idx)
+  }
+
+  SS_A <- SS_T - SS_W
+  pseudo_F <- (SS_A / (k - 1)) / (SS_W / (n - k))
+
+  c(
+    total = SS_T,
+    within = SS_W,
+    between = SS_A,
+    F = pseudo_F
+  )
+}
+
+# Для рисунка используем евклидову матрицу игрушечных точек.
+perma_D <- as.matrix(dist(perma_xy[, c("x", "y")]))
+perma_obs <- permanova_components(perma_D, perma_xy$group)
+perma_obs_F <- unname(perma_obs["F"])
+
+# Одна перестановка меток для визуального примера.
+set.seed(7)
+perma_perm_index <- sample.int(perma_n)
+
+perma_labels <- rbind(
+  data.frame(
+    x = perma_xy$x,
+    y = perma_xy$y,
+    group = perma_xy$group,
+    panel = "Наблюдаемые метки"
+  ),
+  data.frame(
+    x = perma_xy$x,
+    y = perma_xy$y,
+    group = perma_xy$group[perma_perm_index],
+    panel = "Одна перестановка меток"
+  )
+)
+perma_labels$panel <- factor(
+  perma_labels$panel,
+  levels = c("Наблюдаемые метки", "Одна перестановка меток")
+)
+
+# Референсное распределение pseudo-F.
+set.seed(19)
+perma_perm_F <- replicate(199, {
+  group_perm <- factor(
+    sample(as.character(perma_xy$group)),
+    levels = levels(perma_xy$group)
+  )
+  unname(permanova_components(perma_D, group_perm)["F"])
+})
+
+perma_B <- length(perma_perm_F)
+perma_p <- (
+  1 + sum(perma_perm_F >= perma_obs_F)
+) / (perma_B + 1)
+
+perma_perm_df <- data.frame(F = perma_perm_F)
+```
+
+## Вывод о расстояниях: многомерность заставляет делать выбор
+
+**В одномерном случае** для обычной числовой переменной всё относительно прозрачно:
+
+\[
+d_E(x_i,x_j)=|x_i-x_j|.
+\]
+
+Евклидово и манхэттенское расстояния совпадают. Различие между объектами — это просто различие их значений на числовой шкале.
+
+**В многомерном случае** появляются дополнительные решения:
+
+- как сопоставлять масштабы признаков;
+- насколько усиливать большие различия;
+- учитывать ли величины признаков или только присутствие;
+- считать ли общее отсутствие признака сходством;
+- что вообще означает «похожие объекты» в нашей предметной области.
+
+::: {.question}
+Евклид не становится «неправильным» в многомерии. Для сопоставимых морфометрических измерений он может быть прекрасен. Но для видового состава, бинарных признаков и других типов данных его ответ может не совпадать с исследовательским вопросом.
+:::
+
+## Возвращаемся к `dune`: выбор расстояния не чинит MANOVA
+
+Для `dune`:
+
+\[
+n=20,\qquad p=30,\qquad k=4,
+\]
+
+\[
+\nu_E=n-k=16.
+\]
+
+Матрица \(E\) имеет размер \(30\times30\), но её ранг не превышает \(16\). Стандартная MANOVA по-прежнему не может оценить полную остаточную ковариационную структуру.
+
+**Что мы уже исправили:** научились осмысленно измерять различие между двумя участками.
+
+**Что этим не исправили:** число объектов, число исходных откликов и ранг \(E\).
+
+::: {.question}
+Значит, нужно изменить не только расстояние, но и сам способ разложения изменчивости: перейти от ковариационных матриц к матрице попарных различий \(D\).
+:::
+
+## От среднего и центроида — к попарным расстояниям
+
+::: {.columns}
+::: {.column}
+```{r permanova-anova-mean, fig.width=4.2, fig.height=2.75}
+ggplot(perma_xy, aes(group, y, colour = group)) +
+  geom_point(
+    position = position_jitter(width = 0.08, seed = 42),
+    size = 3.5
+  ) +
+  geom_crossbar(
+    data = perma_means,
+    aes(
+      x = group,
+      y = y,
+      ymin = y,
+      ymax = y,
+      colour = group
+    ),
+    inherit.aes = FALSE,
+    width = 0.45,
+    linewidth = 1.2
+  ) +
+  scale_colour_manual(values = perma_group_cols, guide = "none") +
+  labs(
+    title = "ANOVA: групповое среднее",
+    x = NULL,
+    y = "Один отклик"
+  ) +
+  theme_minimal(base_size = 13)
+```
+:::
+
+::: {.column}
+```{r permanova-manova-centroid, fig.width=4.2, fig.height=2.75}
+ggplot(perma_xy, aes(x, y, colour = group)) +
+  geom_point(size = 3.5) +
+  geom_point(
+    data = perma_centroids,
+    shape = 18,
+    size = 7
+  ) +
+  scale_colour_manual(values = perma_group_cols, guide = "none") +
+  labs(
+    title = "MANOVA: групповой центроид",
+    x = "Признак 1",
+    y = "Признак 2"
+  ) +
+  theme_minimal(base_size = 13)
+```
+:::
+:::
+
+В ANOVA используем отклонения \(y_{gi}-\bar y_g\).  
+В MANOVA — векторы отклонений \(\mathbf x_{gi}-\bar{\mathbf x}_g\).
+
+**А что является центроидом для Bray–Curtis или Jaccard?**
+
+Арифметическое среднее исходных столбцов посчитать можно, но оно не играет той же роли, что центроид в евклидовом пространстве. Для таких мер центральное положение группы не строится столь же непосредственно.
+
+::: {.question}
+Можно ли описать изменчивость внутри групп, вообще не вычисляя их центроиды?
+:::
+
+## Смотрим не на центроиды, а на все пары объектов
+
+::: {.columns}
+::: {.column}
+```{r permanova-within-pairs, fig.width=4.4, fig.height=3.1}
+plot_perma_pairs("within")
+```
+
+**Внутригрупповые пары:** оба объекта принадлежат одной группе. Их расстояния описывают разброс внутри групп.
+:::
+
+::: {.column}
+```{r permanova-between-pairs, fig.width=4.4, fig.height=3.1}
+plot_perma_pairs("between")
+```
+
+**Межгрупповые пары:** один объект принадлежит \(A\), другой — \(B\). Их расстояния показывают различие между группами.
+:::
+:::
+
+Для каждой пары \((i,j)\) в матрице \(D\) уже записано число \(d_{ij}\).
+
+::: {.note}
+На рисунке используется двумерная евклидова схема. Для `dune` такие линии в исходном 30-мерном пространстве рисовать не нужно: все пары уже представлены клетками матрицы Bray–Curtis или Jaccard.
+:::
+
+## От матрицы \(D\) к псевдо-\(SS\)
+
+Для **евклидовых расстояний** выполняется точное равенство:
+
+\[
+\sum_{i=1}^{n}\|\mathbf x_i-\bar{\mathbf x}\|^2
+=
+\frac1n\sum_{i<j}\|\mathbf x_i-\mathbf x_j\|^2.
+\]
+
+Сумма квадратов отклонений от центроида равна сумме квадратов попарных расстояний, делённой на \(n\).
+
+PERMANOVA использует правую часть как определение изменчивости для **любой выбранной меры различия**:
+
+\[
+SS_{T,D}=\frac1n\sum_{i<j}d_{ij}^{2},
+\]
+
+\[
+SS_{W,D}
+=
+\sum_{g=1}^{k}
+\frac1{n_g}
+\sum_{\substack{i<j\\g_i=g_j=g}}d_{ij}^{2},
+\]
+
+\[
+SS_{A,D}=SS_{T,D}-SS_{W,D}.
+\]
+
+- \(SS_{T,D}\): все пары объектов;
+- \(SS_{W,D}\): только внутригрупповые пары;
+- \(SS_{A,D}\): получаем вычитанием, а не прямой суммой межгрупповых пар.
+
+::: {.note}
+Здесь \(SS_{\cdot,D}\) — скалярные **псевдо-суммы квадратов из матрицы различий**. Это не скалярные \(SS\) ANOVA из отклонений от среднего и не SSP-матрицы \(E,H,T\) MANOVA. Используются именно **квадраты расстояний**, а не исходные \(d_{ij}\).
+:::
+
+## Наблюдаемый pseudo-\(F\): затем переставляем только метки
+
+::: {.columns}
+::: {.column}
+Получаем статистику, по форме похожую на обычный \(F\):
+
+\[
+F_D=
+\frac{SS_{A,D}/(k-1)}
+{SS_{W,D}/(n-k)}.
+\]
+
+Для нашего игрушечного примера:
+
+\[
+SS_{T,D}=`r sprintf("%.2f", perma_obs["total"])`,
+\]
+
+\[
+SS_{W,D}=`r sprintf("%.2f", perma_obs["within"])`,
+\qquad
+SS_{A,D}=`r sprintf("%.2f", perma_obs["between"])`,
+\]
+
+\[
+\boxed{F_{\mathrm{obs}}=`r sprintf("%.2f", perma_obs_F)`}.
+\]
+
+**Что переставляем при нулевой гипотезе?**  
+Метки \(A\) и \(B\) у объектов.
+
+**Что остаётся неизменным?**  
+Координаты объектов и каждая клетка матрицы \(D\).
+:::
+
+::: {.column}
+```{r permanova-label-permutation, fig.width=4.6, fig.height=3.1}
+ggplot(
+  perma_labels,
+  aes(x, y, fill = group)
+) +
+  geom_point(
+    shape = 21,
+    size = 5,
+    colour = "white",
+    stroke = 1
+  ) +
+  facet_wrap(~panel) +
+  scale_fill_manual(values = perma_group_cols) +
+  coord_equal() +
+  labs(fill = "Метка") +
+  theme_void(base_size = 12) +
+  theme(
+    strip.text = element_text(face = "bold"),
+    legend.position = "bottom"
+  )
+```
+:::
+:::
+
+После каждой перестановки заново разделяем пары на «внутри» и «между» и вычисляем \(F_D^{(b)}\).
+
+::: {.note}
+Мы **не тасуем произвольно клетки матрицы \(D\)**. Переставляются метки групп; попарные различия самих объектов остаются прежними.
+:::
+
+## Референсное распределение и перестановочный \(p\)-value
+
+```{r permanova-permutation-histogram, fig.width=8.6, fig.height=3.15}
+ggplot(perma_perm_df, aes(F)) +
+  geom_histogram(
+    bins = 18,
+    fill = "#9FCACD",
+    colour = "white",
+    linewidth = 0.6
+  ) +
+  geom_vline(
+    xintercept = perma_obs_F,
+    colour = "#D55E00",
+    linewidth = 1.4
+  ) +
+  annotate(
+    "text",
+    x = perma_obs_F,
+    y = Inf,
+    label = "наблюдаемый pseudo-F",
+    vjust = 1.5,
+    hjust = 1.05,
+    colour = "#D55E00",
+    size = 4.5,
+    fontface = "bold"
+  ) +
+  expand_limits(x = perma_obs_F * 1.03) +
+  labs(
+    title = "Что происходит со статистикой при случайных метках групп?",
+    x = "pseudo-F при перестановках",
+    y = "Число перестановок"
+  ) +
+  theme_minimal(base_size = 15)
+```
+
+Для `r perma_B` перестановок используем поправку «плюс одно наблюдение»:
+
+\[
+p=
+\frac{
+1+\#\left\{F_D^{(b)}\geq F_{\mathrm{obs}}\right\}
+}{
+1+B
+}
+=
+`r sprintf("%.3f", perma_p)`.
+\]
+
+Если наблюдаемый \(F_D\) велик относительно перестановочных значений, связь меток групп со структурой различий сильнее ожидаемой при их случайном назначении.
+
+::: {.note}
+Единицы в числителе и знаменателе учитывают саму наблюдаемую статистику и исключают нулевое Monte Carlo \(p\)-value.
+:::
+
+## Допущения PERMANOVA есть
+
+Мы **не будем подробно разбирать их в этой лекции из-за ограничений времени**, но не будем и говорить, что метод «без допущений».
+
+Для корректной интерпретации важны:
+
+- **обменяемость объектов при нулевой гипотезе** и соответствие перестановок дизайну исследования;
+- независимость наблюдений либо правильно заданные ограничения перестановок для зависимого дизайна;
+- содержательно подходящая мера различия;
+- осторожность при различиях **внутригрупповой дисперсии**: значимый тест может отражать не только различие положения групп, но и различие их разброса.
+
+::: {.question}
+Перестановочный метод убирает требование многомерной нормальности, но не отменяет требования к дизайну, независимости и интерпретации результата.
+:::
+
+## ANOVA, MANOVA и PERMANOVA: сопоставление
+
+::: {.map-table}
+| | **ANOVA** | **MANOVA** | **PERMANOVA** |
+|:---|:---|:---|:---|
+| **Сколько уровней у фактора?** | Два и более; возможны несколько факторов и взаимодействия | Два и более; возможны несколько факторов и взаимодействия | Два и более; возможны сложные дизайны при правильной схеме перестановок |
+| **Сколько переменных отклика?** | Одна | Несколько, рассматриваемых совместно | Одна или много; можно работать сразу с матрицей \(D\) |
+| **Что ожидаем от откликов?** | Числовой отклик; нормальные независимые остатки, равенство дисперсий | Вектор числовых откликов; многомерная нормальность остатков, общая \(\Sigma\) | Осмысленная мера различия; нормальность не требуется, но нужна корректная обменяемость |
+| **Что описывает положение группы?** | Среднее \(\bar y_g\) | Центроид \(\bar{\mathbf x}_g\) | Явный центроид в исходном пространстве не требуется |
+| **Что раскладываем?** | Скалярные \(SS\) из отклонений от средних | SSP-матрицы \(T=E+H\) | Скалярные псевдо-\(SS\) из квадратов попарных различий |
+| **Ведущая статистика** | \(F\) | Wilks \(\Lambda\), Pillai и другие | Pseudo-\(F_D\) |
+| **Откуда берём \(p\)-value?** | Параметрическое \(F\)-распределение | Параметрическая теория, точная или приближённая | Перестановки меток согласно дизайну |
+| **Роль расстояния** | Обычно не обсуждается отдельно: один числовой отклик | Отклонения в пространстве признаков и их ковариации | Выбранная мера \(d_{ij}\) — центральная часть модели |
+:::
+:::
+
+## Итог: три способа сравнивать группы
+
+- **ANOVA:** сравниваем групповые средние одного числового отклика.
+- **MANOVA:** сравниваем центроиды нескольких откликов и учитываем их ковариационную структуру.
+- **PERMANOVA:** разлагаем изменчивость непосредственно по квадратам попарных различий и оцениваем значимость перестановками.
+
+При этом:
+
+1. выбор расстояния — содержательное решение, а не техническая настройка;
+2. \(SS\) в трёх подходах связаны по смыслу, но вычисляются по-разному;
+3. перестановки не делают метод свободным от допущений;
+4. значимый общий тест не заменяет последующий разбор характера различий.
+
+::: {.question .big .center}
+Для `dune` получаем логическую цепочку:
+\[
+X\ \longrightarrow\ D_{\mathrm{Bray-Curtis}}
+\ \longrightarrow\ SS_{\cdot,D}
+\ \longrightarrow\ F_D
+\ \longrightarrow\ \text{перестановки меток }Management.
+\]
+:::
