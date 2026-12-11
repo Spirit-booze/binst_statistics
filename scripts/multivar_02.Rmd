@@ -1,0 +1,1090 @@
+---
+title: "Многомерные данные 2"
+subtitle: "Методы кластеризации: от методов линковки до метрик качества"
+author: "Иван Валиев"
+date: "`r Sys.Date()`"
+output:
+  slidy_presentation:
+    self_contained: true
+    math_method: katex
+    fig_width: 9
+    fig_height: 4.8
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center",
+  dev = "png",
+  fig.retina = 2
+)
+
+library(ggplot2)
+
+theme_set(
+  theme_minimal(base_size = 18, base_family = "sans") +
+    theme(
+      panel.grid.minor = element_blank(),
+      plot.title = element_text(face = "bold")
+    )
+)
+
+# UCI Wine через актуальный пакет rattle.
+data(wine, package = "rattle")
+
+# Type скрываем от алгоритмов кластеризации.
+wine_type <- factor(
+  wine$Type,
+  levels = c("1", "2", "3"),
+  labels = c("Класс 1", "Класс 2", "Класс 3")
+)
+wine_x <- as.matrix(
+  wine[, setdiff(names(wine), "Type"), drop = FALSE]
+)
+wine_scaled <- scale(wine_x)
+
+wine_cols <- c(
+  "Класс 1" = "#0072B2",
+  "Класс 2" = "#D55E00",
+  "Класс 3" = "#009E73"
+)
+
+# PCA используется только для визуального знакомства с данными.
+wine_pca <- prcomp(
+  wine_scaled,
+  center = FALSE,
+  scale. = FALSE
+)
+wine_pca_df <- data.frame(
+  PC1 = wine_pca$x[, 1],
+  PC2 = wine_pca$x[, 2],
+  Type = wine_type
+)
+
+pc_xpad <- diff(range(wine_pca_df$PC1)) * 0.06
+pc_ypad <- diff(range(wine_pca_df$PC2)) * 0.08
+wine_pc_xlim <- range(wine_pca_df$PC1) + c(-pc_xpad, pc_xpad)
+wine_pc_ylim <- range(wine_pca_df$PC2) + c(-pc_ypad, pc_ypad)
+
+# Несколько характеристик с заметно разными шкалами.
+wine_range_features <- c(
+  "Alcohol", "Magnesium", "Hue", "Proline"
+)
+wine_range_table <- data.frame(
+  Признак = wine_range_features,
+  Минимум = apply(
+    wine_x[, wine_range_features, drop = FALSE],
+    2,
+    min
+  ),
+  Максимум = apply(
+    wine_x[, wine_range_features, drop = FALSE],
+    2,
+    max
+  ),
+  row.names = NULL,
+  check.names = FALSE
+)
+
+# Три разные геометрические ситуации для обзора методов.
+set.seed(42)
+
+shape_compact <- rbind(
+  data.frame(
+    x = rnorm(35, 0, 0.32),
+    y = rnorm(35, 0, 0.32)
+  ),
+  data.frame(
+    x = rnorm(35, 1.8, 0.32),
+    y = rnorm(35, 0.2, 0.32)
+  )
+)
+shape_compact$panel <- "1. Компактные группы"
+
+shape_theta <- seq(0, pi, length.out = 45)
+shape_curved <- rbind(
+  data.frame(
+    x = cos(shape_theta) + rnorm(45, 0, 0.045),
+    y = sin(shape_theta) + rnorm(45, 0, 0.045)
+  ),
+  data.frame(
+    x = 1 - cos(shape_theta) + rnorm(45, 0, 0.045),
+    y = 0.55 - sin(shape_theta) + rnorm(45, 0, 0.045)
+  )
+)
+shape_curved$panel <- "2. Изогнутая структура"
+
+shape_noise <- rbind(
+  data.frame(
+    x = c(
+      rnorm(28, 0, 0.22),
+      rnorm(28, 1.7, 0.22),
+      runif(15, -1, 3)
+    ),
+    y = c(
+      rnorm(28, 0, 0.22),
+      rnorm(28, 0.2, 0.22),
+      runif(15, -0.8, 1.5)
+    )
+  )
+)
+shape_noise$panel <- "3. Плотные группы и шум"
+
+shape_demo <- rbind(
+  shape_compact,
+  shape_curved,
+  shape_noise
+)
+shape_demo$panel <- factor(
+  shape_demo$panel,
+  levels = c(
+    "1. Компактные группы",
+    "2. Изогнутая структура",
+    "3. Плотные группы и шум"
+  )
+)
+```
+
+## Многомерные данные: какие задачи мы умеем ставить?
+
+<style>
+.slide {
+  background: #F7F8FA;
+  color: #24313D;
+  padding-left: 55px;
+  padding-right: 55px;
+}
+.slide h1, .slide h2 {
+  color: #17324D;
+  font-family: "FreeSans", sans-serif;
+  letter-spacing: -0.02em;
+}
+.slide h2 {
+  border-bottom: 3px solid #2A7F86;
+  padding-bottom: 10px;
+  margin-bottom: 24px;
+}
+.slide p, .slide li {
+  font-size: 25px;
+  line-height: 1.30;
+}
+.slide li { margin-bottom: 9px; }
+.slide strong { color: #17324D; }
+.question {
+  background: #E8F2F2;
+  border-left: 7px solid #2A7F86;
+  padding: 16px 24px;
+  margin: 18px 0;
+  font-size: 27px;
+  line-height: 1.28;
+}
+.note {
+  color: #586875;
+  font-size: 20px !important;
+  margin-top: 16px;
+}
+.columns { display: flex; gap: 26px; align-items: stretch; }
+.column { flex: 1; }
+.big { font-size: 31px !important; }
+.center { text-align: center; }
+.map-table { font-size: 18px !important; line-height: 1.20 !important; }
+.map-table th { background: #E8F2F2; color: #17324D; }
+.map-table th, .map-table td { padding: 8px 9px; }
+@page { size: 13.333in 7.5in; margin: 0; }
+@media print {
+  html, body { margin: 0 !important; padding: 0 !important; background: #F7F8FA; }
+  .slide {
+    width: 13.333in !important;
+    height: 7.5in !important;
+    box-sizing: border-box;
+    padding: 36px 55px !important;
+    overflow: hidden;
+    page-break-before: always !important;
+    page-break-after: auto !important;
+    break-after: auto !important;
+  }
+  .slide.titlepage { page-break-before: avoid !important; }
+  #slidy-toolbar, #slidy-help { display: none !important; }
+}
+</style>
+
+| Исследовательский вопрос | Что известно заранее? | Типичные методы |
+|:---|:---|:---|
+| Различаются ли заданные группы по совокупности признаков? | Метки групп известны | MANOVA, PERMANOVA |
+| Как компактно изобразить объекты и их различия? | Метки не нужны | PCA, PCoA/MDS, nMDS, UMAP |
+| **Есть ли среди объектов неизвестные подгруппы?** | **Метки групп неизвестны** | **Кластеризация** |
+| Как внешние переменные связаны со структурой данных? | Есть дополнительные предикторы | RDA, CCA и связанные методы |
+
+**До этого:** группа была задана заранее — например, вид пингвина или режим управления участком.
+
+**Теперь:** группировку объектов мы хотим получить из самих данных.
+
+::: {.question}
+Кластеризация отвечает не на вопрос «различаются ли заданные группы?», а на вопрос **«какие объекты образуют похожие между собой подгруппы?»**
+:::
+
+## Кластеризация и классификация: не одно и то же
+
+::: {.columns}
+::: {.column}
+### Классификация
+
+- метки классов известны для обучающих объектов;
+- алгоритм учится предсказывать эти метки;
+- качество можно проверить на новых объектах;
+- это **обучение с учителем**.
+
+Пример: по химическому составу предсказать известный класс вина.
+:::
+
+::: {.column}
+### Кластеризация
+
+- метки групп алгоритму не даны;
+- алгоритм ищет структуру сходства;
+- число и смысл групп могут зависеть от метода;
+- это **обучение без учителя**.
+
+Пример: найти вина со схожим химическим профилем, не используя метку `Type`.
+:::
+:::
+
+::: {.question}
+Найденный кластер не обязан совпадать с сортом, диагнозом или другой заранее известной категорией. Сначала это **группа похожих по выбранным признакам объектов**; её содержательный смысл ещё предстоит проверить.
+:::
+
+## Данные: химический состав итальянских вин
+
+::: {.columns}
+::: {.column}
+```{r wine-photo, echo=FALSE, out.width="100%"}
+knitr::include_graphics("../graphics/виноград_для_слайда.jpg")
+```
+
+<small>Фото: [Fatih Yurtman / Pexels](https://www.pexels.com/photo/vibrant-cluster-of-grapes-on-a-vine-33505007/).</small>
+:::
+
+::: {.column}
+**UCI Wine:** `r nrow(wine_x)` образцов, `r ncol(wine_x)` химических признаков.
+
+**Что находится в \(X\)?**
+
+- алкоголь, органические кислоты и минеральные компоненты;
+- фенольные соединения, включая флавоноиды;
+- цвет, оттенок и оптические характеристики;
+- пролин.
+
+**Что скрыто от алгоритма?**
+
+Столбец `Type`: в данных известны **три культивара**, но при кластеризации мы их не используем.
+
+**Можно ли по химическому составу разбить вина на три группы — и совпадут ли они с культиварами?**
+:::
+:::
+
+**У признаков разные шкалы:**
+
+```{r wine-feature-ranges}
+knitr::kable(
+  wine_range_table,
+  digits = 2,
+  align = c("l", "r", "r")
+)
+```
+
+Перед евклидовой кластеризацией стандартизируем каждый столбец: `scale(wine_x)`.
+
+## Что видно в данных без меток — и что приоткрывается после?
+
+Один и тот же PCA стандартизированных химических признаков. **Слева метки скрыты, справа открыты только для сравнения.**
+
+::: {.columns}
+::: {.column}
+```{r wine-pca-unlabelled, fig.width=4.4, fig.height=3.55}
+ggplot(wine_pca_df, aes(PC1, PC2)) +
+  geom_point(
+    colour = "grey45",
+    alpha = 0.75,
+    size = 2.2
+  ) +
+  coord_cartesian(
+    xlim = wine_pc_xlim,
+    ylim = wine_pc_ylim
+  ) +
+  labs(
+    title = "Вход кластеризации",
+    x = "PC1",
+    y = "PC2"
+  ) +
+  theme_minimal(base_size = 13)
+```
+:::
+
+::: {.column}
+```{r wine-pca-labelled, fig.width=4.4, fig.height=3.55}
+ggplot(wine_pca_df, aes(PC1, PC2, colour = Type)) +
+  geom_point(alpha = 0.80, size = 2.2) +
+  scale_colour_manual(values = wine_cols) +
+  coord_cartesian(
+    xlim = wine_pc_xlim,
+    ylim = wine_pc_ylim
+  ) +
+  labs(
+    title = "Известные классы для проверки",
+    x = "PC1",
+    y = "PC2",
+    colour = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom")
+```
+:::
+:::
+
+- PCA здесь нужен **только для иллюстрации**.
+- Кластеризовать дальше будем объекты в пространстве 13 стандартизированных признаков.
+- Видимые на плоскости группы не обязаны полностью совпадать с результатом кластеризации в исходном пространстве.
+
+## Что мы вообще называем кластером?
+
+```{r cluster-geometries, fig.width=9.0, fig.height=3.0}
+ggplot(shape_demo, aes(x, y)) +
+  geom_point(
+    colour = "#2A7F86",
+    alpha = 0.72,
+    size = 1.8
+  ) +
+  facet_wrap(~panel, scales = "free", nrow = 1) +
+  theme_void(base_size = 13) +
+  theme(
+    strip.text = element_text(
+      face = "bold",
+      colour = "#17324D"
+    )
+  )
+```
+
+Разные определения ведут к разным алгоритмам:
+
+- **компактная группа вокруг центра** — k-means, k-medoids;
+- **иерархия вложенных объединений** — agglomerative clustering;
+- **область повышенной плотности** — DBSCAN и связанные методы;
+- **компонента вероятностной смеси** — Gaussian mixture;
+- **связная группа в графе сходства** — спектральная кластеризация.
+
+::: {.question}
+Не существует определения кластера и алгоритма, одинаково хорошо подходящих для любой структуры данных.
+:::
+
+## Семейства методов кластеризации и их реализации в R
+
+::: {.map-table}
+| Семейство | Основная идея | Примеры | Реализации в R |
+|:---|:---|:---|:---|
+| **Разбиение на \(k\) групп** | Минимизировать различия объектов внутри заданного числа кластеров | k-means, k-medoids/PAM | `stats::kmeans()`, `cluster::pam()` |
+| **Иерархические** | Последовательно объединять или делить группы; получать дерево решений | Agglomerative, divisive | `stats::hclust()`, `cluster::agnes()`, `cluster::diana()` |
+| **Плотностные** | Искать области повышенной плотности; разреженные точки считать шумом | DBSCAN, OPTICS, HDBSCAN | `dbscan::dbscan()`, `dbscan::optics()`, `dbscan::hdbscan()` |
+| **Вероятностные смеси** | Представить данные смесью распределений; оценить вероятности принадлежности | Gaussian mixture models | `mclust::Mclust()` |
+| **Графовые и спектральные** | Строить граф сходства и использовать его спектральное представление | Spectral clustering | `kernlab::specc()` |
+:::
+
+**Отдельная категория — мягкая кластеризация:** объект может частично принадлежать нескольким группам, например в `cluster::fanny()` или вероятностных смесях.
+
+::: {.note}
+Силуэт и другие меры качества применимы к разным методам, но каждая мера также имеет собственные предпочтения: например, любит компактные и хорошо отделённые группы.
+:::
+
+## Как выбрать подход — и что разберём подробно?
+
+| Ситуация | Естественный кандидат |
+|:---|:---|
+| Нужно разбиение на \(k\) компактных групп | k-means или k-medoids |
+| Нужна иерархия объединений и дендрограмма | Иерархическая кластеризация |
+| Есть шум, вытянутые формы, неизвестное число групп | DBSCAN / HDBSCAN |
+| Нужны вероятности принадлежности и эллиптические группы | Смесь нормальных распределений |
+| Кластеры задаются сложной структурой сходства | Спектральная кластеризация |
+
+**В этой лекции:**
+
+1. **k-means** — разберём механику по шагам.
+2. **Иерархическую кластеризацию** — шаги и методы linkage.
+3. **DBSCAN и OPTICS** — только общие идеи и область применения.
+4. **Качество кластеризации** — внутренние, внешние меры и стабильность; подробно — silhouette.
+
+::: {.question}
+Даже после выбора алгоритма результат зависит от признаков, масштабирования, расстояния и параметров. Сравнивать нужно не только «какая кластеризация красивее», но и **что именно алгоритм оптимизирует**.
+:::
+
+```{r kmeans-prepare, include=FALSE}
+# Десять конкретных образцов Wine и два признака.
+# Type нужен только для последующей проверки, в кластеризации не участвует.
+toy_idx <- c(1:5, 131:135)
+toy_idx_features <- c("Flavanoids", "Color")
+
+toy_x <- scale(
+  wine[toy_idx, toy_idx_features, drop = FALSE]
+)
+toy_x <- as.matrix(toy_x)
+
+toy_df <- data.frame(
+  id = seq_len(nrow(toy_x)),
+  x = toy_x[, 1],
+  y = toy_x[, 2]
+)
+
+# Фиксированные «случайные» начальные метки.
+# Старт специально не идеален: потребуется две итерации.
+toy_lab0 <- factor(
+  c(1, 1, 1, 2, 1, 2, 1, 1, 2, 2),
+  levels = c(1, 2)
+)
+
+toy_centroids <- function(labels) {
+  data.frame(
+    cluster = factor(levels(labels), levels = levels(labels)),
+    x = as.numeric(tapply(toy_df$x, labels, mean)),
+    y = as.numeric(tapply(toy_df$y, labels, mean))
+  )
+}
+
+toy_assign <- function(labels) {
+  centroids <- toy_centroids(labels)
+
+  distances <- sapply(seq_along(levels(labels)), function(k) {
+    sqrt(
+      (toy_df$x - centroids$x[k])^2 +
+      (toy_df$y - centroids$y[k])^2
+    )
+  })
+
+  factor(
+    max.col(-distances, ties.method = "first"),
+    levels = levels(labels)
+  )
+}
+
+toy_wss <- function(labels) {
+  centroids <- toy_centroids(labels)
+  labels_int <- as.integer(as.character(labels))
+
+  sum(
+    (toy_df$x - centroids$x[labels_int])^2 +
+    (toy_df$y - centroids$y[labels_int])^2
+  )
+}
+
+# Три состояния разбиения и дополнительная проверка остановки.
+toy_lab1 <- toy_assign(toy_lab0)
+toy_lab2 <- toy_assign(toy_lab1)
+toy_lab3 <- toy_assign(toy_lab2)
+
+toy_cent0 <- toy_centroids(toy_lab0)
+toy_cent1 <- toy_centroids(toy_lab1)
+toy_cent2 <- toy_centroids(toy_lab2)
+
+stopifnot(identical(toy_lab2, toy_lab3))
+
+toy_wss_df <- data.frame(
+  step = 0:2,
+  WSS = c(
+    toy_wss(toy_lab0),
+    toy_wss(toy_lab1),
+    toy_wss(toy_lab2)
+  )
+)
+
+toy_xpad <- diff(range(toy_df$x)) * 0.10
+toy_ypad <- diff(range(toy_df$y)) * 0.10
+toy_xlim <- range(toy_df$x) + c(-toy_xpad, toy_xpad)
+toy_ylim <- range(toy_df$y) + c(-toy_ypad, toy_ypad)
+
+toy_cols <- c("1" = "#0072B2", "2" = "#D55E00")
+
+plot_toy_kmeans <- function(
+    labels,
+    centroids = NULL,
+    title = NULL) {
+  dat <- toy_df
+  dat$cluster <- labels
+
+  p <- ggplot(dat, aes(x, y, colour = cluster)) +
+    geom_point(size = 4.2) +
+    geom_text(
+      aes(label = id),
+      nudge_y = 0.16,
+      size = 3.8,
+      fontface = "bold",
+      show.legend = FALSE
+    ) +
+    scale_colour_manual(values = toy_cols, guide = "none") +
+    coord_equal(
+      xlim = toy_xlim,
+      ylim = toy_ylim,
+      clip = "off"
+    ) +
+    labs(
+      title = title,
+      x = "Flavanoids, стандартизовано",
+      y = "Color, стандартизовано"
+    ) +
+    theme_minimal(base_size = 13) +
+    theme(
+      panel.grid.minor = element_blank(),
+      plot.title = element_text(face = "bold")
+    )
+
+  if (!is.null(centroids)) {
+    p <- p +
+      geom_point(
+        data = centroids,
+        aes(x, y, colour = cluster),
+        inherit.aes = FALSE,
+        shape = 4,
+        size = 5,
+        stroke = 1.5
+      ) +
+      geom_text(
+        data = centroids,
+        aes(
+          x,
+          y,
+          label = paste0("C", cluster),
+          colour = cluster
+        ),
+        inherit.aes = FALSE,
+        nudge_y = 0.22,
+        size = 4.2,
+        fontface = "bold",
+        show.legend = FALSE
+      )
+  }
+
+  p
+}
+
+# Полный Wine: заранее выбираем k = 3 для сравнения с Type.
+set.seed(42)
+wine_k3 <- kmeans(
+  wine_scaled,
+  centers = 3,
+  nstart = 50,
+  iter.max = 100
+)
+wine_pca_df$Cluster <- factor(wine_k3$cluster)
+
+# Зависимость WSS от числа кластеров.
+wine_k_series <- lapply(1:8, function(k) {
+  set.seed(100 + k)
+  kmeans(
+    wine_scaled,
+    centers = k,
+    nstart = 50,
+    iter.max = 100
+  )
+})
+
+wine_k_wss <- data.frame(
+  k = 1:8,
+  WSS = sapply(
+    wine_k_series,
+    function(fit) fit$tot.withinss
+  )
+)
+
+# k-means на трёх геометрических примерах из вводного блока.
+shape_kmeans <- do.call(
+  rbind,
+  lapply(split(shape_demo, shape_demo$panel), function(dat) {
+    set.seed(42)
+    fit <- kmeans(
+      dat[, c("x", "y")],
+      centers = 2,
+      nstart = 20,
+      iter.max = 100
+    )
+    dat$cluster <- factor(fit$cluster)
+    dat
+  })
+)
+rownames(shape_kmeans) <- NULL
+```
+
+## k-means на игрушечном примере: десять вин, два признака
+
+Возьмём **10 образцов Wine** и оставим только:
+
+- `Flavanoids` — флавоноиды;
+- `Color` — интенсивность цвета.
+
+Оба признака стандартизованы **внутри этого учебного подмножества**. Метки `Type` скрыты.
+
+```{r kmeans-toy-data, fig.width=6.4, fig.height=4.2}
+ggplot(toy_df, aes(x, y)) +
+  geom_point(
+    size = 4.2,
+    colour = "grey45"
+  ) +
+  geom_text(
+    aes(label = id),
+    nudge_y = 0.16,
+    size = 4,
+    fontface = "bold"
+  ) +
+  coord_equal(
+    xlim = toy_xlim,
+    ylim = toy_ylim,
+    clip = "off"
+  ) +
+  labs(
+    title = "Вход алгоритма: только координаты объектов",
+    x = "Flavanoids, стандартизовано",
+    y = "Color, стандартизовано"
+  ) +
+  theme_minimal(base_size = 14)
+```
+
+Для демонстрации зададим **\(k=2\)**: хотим разбить десять объектов на две группы.
+
+::: {.note}
+Числа у точек — идентификаторы объектов, а не классы. Пока алгоритм не знает, какие из них похожи.
+:::
+
+## Шаг 0: случайно инициализируем ярлыки
+
+Назначим каждому объекту метку \(1\) или \(2\).
+
+```{r kmeans-toy-initial-labels, fig.width=6.5, fig.height=4.1}
+plot_toy_kmeans(
+  labels = toy_lab0,
+  title = "Стартовое разбиение: метки случайны"
+)
+```
+
+Начальные метки:
+
+```{r kmeans-toy-initial-vector}
+toy_initial_table <- data.frame(
+  Объект = toy_df$id,
+  Начальная_метка = toy_lab0
+)
+knitr::kable(
+  toy_initial_table,
+  align = c("r", "r")
+)
+```
+
+Пока это не «обнаруженные кластеры», а просто **стартовое разбиение**. Цифры \(1\) и \(2\) условны: поменять их местами можно без изменения смысла.
+
+## Шаг 1: где находятся центроиды стартовых групп?
+
+```{r kmeans-toy-initial-centroids, fig.width=6.5, fig.height=3.85}
+plot_toy_kmeans(
+  labels = toy_lab0,
+  centroids = toy_cent0,
+  title = "Кресты — центроиды текущих групп"
+)
+```
+
+Для группы \(C_k\) центроид — это **вектор покоординатных средних**:
+
+\[
+\boldsymbol\mu_k
+=
+\frac1{n_k}
+\sum_{i\in C_k}\mathbf x_i.
+\]
+
+В нашем двумерном случае:
+
+\[
+\boldsymbol\mu_k
+=
+\begin{pmatrix}
+\overline{\mathrm{Flavanoids}}_k\\
+\overline{\mathrm{Color}}_k
+\end{pmatrix}.
+\]
+
+::: {.note}
+Это тот же геометрический центр группы, который мы обсуждали в MANOVA. Только теперь состав групп не задан заранее и будет пересматриваться.
+:::
+
+## Шаг 2: переназначаем ярлыки по ближайшему центроиду
+
+```{r kmeans-toy-first-assignment, fig.width=6.5, fig.height=3.85}
+plot_toy_kmeans(
+  labels = toy_lab1,
+  centroids = toy_cent0,
+  title = "Новые цвета точек; кресты ещё показывают старые центроиды"
+)
+```
+
+Для каждого объекта выбираем ближайший центроид:
+
+\[
+c_i
+\longleftarrow
+\arg\min_k
+\left\|\mathbf x_i-\boldsymbol\mu_k\right\|^2.
+\]
+
+- вычисляем расстояние до каждого из \(k\) центроидов;
+- назначаем объект в группу ближайшего;
+- извлекать квадратный корень необязательно: минимум расстояния и его квадрата достигается на одном центроиде.
+
+У нас изменились метки объектов **`r paste(which(toy_lab0 != toy_lab1), collapse = ", ")`**.
+
+::: {.question}
+После переназначения состав групп изменился. Значит, их центроиды нужно пересчитать.
+:::
+
+## Повторяем: новые центроиды, новое переназначение
+
+```{r kmeans-toy-second-assignment, fig.width=6.5, fig.height=3.9}
+plot_toy_kmeans(
+  labels = toy_lab2,
+  centroids = toy_cent1,
+  title = "Итерация 2: пересчитанные кресты и следующие метки"
+)
+```
+
+Снова выполняем два действия:
+
+1. пересчитываем центроиды по группам предыдущего шага;
+2. переназначаем каждый объект к ближайшему центроиду.
+
+На этой итерации изменилась метка объекта **`r paste(which(toy_lab1 != toy_lab2), collapse = ", ")`**.
+
+**Дальше:**
+
+- пересчитываем центроиды ещё раз;
+- снова проверяем расстояния;
+- на этот раз ни одна метка не меняется.
+
+::: {.question}
+Если при очередной проверке ни один объект не сменил группу, дальнейшие итерации уже ничего не изменят.
+:::
+
+## Остановка: метки стабильны, WSS уменьшалась
+
+::: {.columns}
+::: {.column}
+```{r kmeans-toy-final, fig.width=4.4, fig.height=3.15}
+plot_toy_kmeans(
+  labels = toy_lab2,
+  centroids = toy_cent2,
+  title = "Итоговое разбиение"
+)
+```
+:::
+
+::: {.column}
+```{r kmeans-toy-wss, fig.width=4.4, fig.height=3.15}
+ggplot(toy_wss_df, aes(step, WSS)) +
+  geom_line(
+    colour = "#2A7F86",
+    linewidth = 1.1
+  ) +
+  geom_point(
+    colour = "#2A7F86",
+    size = 3.5
+  ) +
+  scale_x_continuous(
+    breaks = 0:2,
+    labels = c("Старт", "1", "2")
+  ) +
+  labs(
+    title = "Внутрикластерная сумма квадратов",
+    x = "Итерация",
+    y = "WSS"
+  ) +
+  theme_minimal(base_size = 13)
+```
+:::
+:::
+
+k-means минимизирует **внутрикластерную сумму квадратов**:
+
+\[
+WSS
+=
+\sum_{k=1}^{K}
+\sum_{i\in C_k}
+\left\|\mathbf x_i-\boldsymbol\mu_k\right\|^2.
+\]
+
+На каждом полном шаге WSS не возрастает. Останавливаемся, когда:
+
+- метки больше не меняются;
+- либо изменения центроидов становятся пренебрежимо малыми;
+- либо достигнут `iter.max`.
+
+::: {.note}
+Алгоритм находит **локальный**, а не гарантированно глобальный минимум WSS. Поэтому стартовые метки имеют значение.
+:::
+
+## Полный Wine: 178 объектов, 13 признаков, \(k=3\)
+
+```{r kmeans-full-wine-code, echo=TRUE, eval=FALSE}
+set.seed(42)
+wine_k3 <- kmeans(
+  wine_scaled,
+  centers = 3,
+  nstart = 50,
+  iter.max = 100
+)
+```
+
+`nstart = 50` означает **50 независимых случайных инициализаций**. R выбирает решение с наименьшей WSS среди этих запусков.
+
+::: {.columns}
+::: {.column}
+```{r kmeans-full-wine-plot, fig.width=4.7, fig.height=3.25}
+ggplot(
+  wine_pca_df,
+  aes(PC1, PC2, colour = Cluster)
+) +
+  geom_point(size = 2.2, alpha = 0.80) +
+  scale_colour_manual(
+    values = c(
+      "1" = "#0072B2",
+      "2" = "#D55E00",
+      "3" = "#009E73"
+    )
+  ) +
+  labs(
+    title = "Найденные кластеры на плоскости PCA",
+    colour = "Кластер"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom")
+```
+:::
+
+::: {.column}
+**Сопоставление с известными классами:**
+
+```{r kmeans-full-wine-table}
+wine_k3_table <- table(
+  Известный_класс = wine_type,
+  Кластер = wine_k3$cluster
+)
+knitr::kable(wine_k3_table)
+```
+
+Доля общей суммы квадратов между кластерами:
+
+\[
+\frac{SS_{\mathrm{between}}}{SS_{\mathrm{total}}}
+=
+`r sprintf("%.3f", wine_k3$betweenss / wine_k3$totss)`.
+\]
+:::
+:::
+
+::: {.note}
+Номера кластеров не являются номерами классов. Эта таблица — внешняя проверка, а не часть алгоритма. PCA используется для рисунка; k-means работал со всеми 13 стандартизированными признаками.
+:::
+
+## Сколько кластеров выбирать — и сколько стоит вычисление?
+
+::: {.columns}
+::: {.column}
+```{r kmeans-wss-elbow, fig.width=4.5, fig.height=3.15}
+ggplot(wine_k_wss, aes(k, WSS)) +
+  geom_line(
+    colour = "#2A7F86",
+    linewidth = 1.1
+  ) +
+  geom_point(
+    colour = "#2A7F86",
+    size = 3
+  ) +
+  scale_x_continuous(breaks = 1:8) +
+  labs(
+    title = "WSS при разных k",
+    x = "Число кластеров k",
+    y = "WSS"
+  ) +
+  theme_minimal(base_size = 13)
+```
+:::
+
+::: {.column}
+**Почему нельзя просто минимизировать WSS по \(k\)?**
+
+С ростом \(k\) WSS не возрастает. При \(k=n\) каждый объект — собственный кластер, и WSS равна нулю.
+
+**«Локоть»** — лишь эвристика: ищем место, после которого добавление кластеров даёт меньший выигрыш. Чёткого локтя может не быть.
+
+Дополнительно учитываем:
+
+- устойчивость разбиения;
+- интерпретируемость;
+- внешние меры, если есть метки;
+- предметный смысл групп.
+:::
+:::
+
+**Вычислительная стоимость:** на шаге назначения сравниваем \(n\) объектов с \(k\) центроидами по \(p\) признакам — примерно \(O(nkp)\) на итерацию. `nstart = 50` умножает работу на число стартов. Матрицу \(n\times n\) хранить не требуется, поэтому k-means часто применим к большим данным.
+
+```{r kmeans-limitations-prepare, include=FALSE}
+make_kmeans_case <- function(dat, k, panel, seed = 42) {
+  set.seed(seed)
+
+  fit <- kmeans(
+    dat[, c("x", "y")],
+    centers = k,
+    nstart = 20,
+    iter.max = 100
+  )
+
+  points <- dat[, c("x", "y")]
+  points$cluster <- factor(fit$cluster)
+  points$panel <- panel
+
+  centroids <- aggregate(
+    cbind(x, y) ~ cluster,
+    data = points,
+    FUN = mean
+  )
+  centroids$panel <- panel
+
+  list(
+    points = points,
+    centroids = centroids
+  )
+}
+
+kmeans_cases <- list(
+  make_kmeans_case(
+    shape_compact,
+    k = 2,
+    panel = "1. Компактные группы\nудачное разбиение"
+  ),
+  make_kmeans_case(
+    shape_curved,
+    k = 2,
+    panel = "2. Изогнутая структура\nне та геометрия"
+  ),
+  make_kmeans_case(
+    shape_noise,
+    k = 2,
+    panel = "3. Плотные группы и шум\nвыбросы тоже назначены"
+  )
+)
+
+# Два симметричных облачка с центрами (0, 0) и (3, 0).
+# При k = 1 общий центроид окажется ровно в (1.5, 0).
+base_cloud <- data.frame(
+  x = c(-0.6, -0.4, -0.2, 0, 0.2, 0.4, 0.6),
+  y = c(0, 0.2, -0.2, 0.1, -0.1, 0.2, -0.2)
+)
+
+two_clouds <- rbind(
+  base_cloud,
+  transform(base_cloud, x = x + 3)
+)
+
+kmeans_cases[[4]] <- make_kmeans_case(
+  two_clouds,
+  k = 1,
+  panel = "4. Два облачка, k = 1\nцентроид ровно между ними"
+)
+
+# Одно однородное облачко, которое алгоритм обязан разделить на две части.
+set.seed(12)
+one_cloud <- data.frame(
+  x = rnorm(60, 0, 0.55),
+  y = rnorm(60, 0, 0.55)
+)
+
+kmeans_cases[[5]] <- make_kmeans_case(
+  one_cloud,
+  k = 2,
+  panel = "5. Одно облачко, k = 2\nнавязанный разрез"
+)
+
+kmeans_cases_points <- do.call(
+  rbind,
+  lapply(kmeans_cases, function(z) z$points)
+)
+kmeans_cases_centroids <- do.call(
+  rbind,
+  lapply(kmeans_cases, function(z) z$centroids)
+)
+
+kmeans_case_levels <- c(
+  "1. Компактные группы\nудачное разбиение",
+  "2. Изогнутая структура\nне та геометрия",
+  "3. Плотные группы и шум\nвыбросы тоже назначены",
+  "4. Два облачка, k = 1\nцентроид ровно между ними",
+  "5. Одно облачко, k = 2\nнавязанный разрез"
+)
+
+kmeans_cases_points$panel <- factor(
+  kmeans_cases_points$panel,
+  levels = kmeans_case_levels
+)
+kmeans_cases_centroids$panel <- factor(
+  kmeans_cases_centroids$panel,
+  levels = kmeans_case_levels
+)
+```
+
+## Когда k-means возвращает содержательно неудачный результат?
+
+```{r kmeans-limitations-five-cases, fig.width=9.0, fig.height=4.35}
+ggplot(
+  kmeans_cases_points,
+  aes(x, y, colour = cluster)
+) +
+  geom_point(
+    size = 1.65,
+    alpha = 0.78
+  ) +
+  geom_point(
+    data = kmeans_cases_centroids,
+    aes(x, y, colour = cluster),
+    shape = 4,
+    size = 3.6,
+    stroke = 1.25
+  ) +
+  facet_wrap(
+    ~panel,
+    scales = "free",
+    nrow = 2
+  ) +
+  scale_colour_manual(
+    values = c(
+      "1" = "#0072B2",
+      "2" = "#D55E00"
+    ),
+    guide = "none"
+  ) +
+  labs(
+    title = "Один и тот же алгоритм; кресты — найденные центроиды",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_void(base_size = 11) +
+  theme(
+    strip.text = element_text(
+      face = "bold",
+      colour = "#17324D",
+      lineheight = 0.95
+    ),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+**Два последних случая — не ошибки арифметики:**
+
+- при \(k=1\) алгоритм честно усредняет два облачка: центроид может оказаться в пустоте и не быть похожим ни на один реальный объект;
+- при \(k=2\) алгоритм обязан разделить данные на две группы, даже если перед ним одно однородное облачко.
+
+::: {.question}
+k-means всегда возвращает ровно \(k\) групп и минимизирует WSS для заданного \(k\). Он не решает, существует ли кластерная структура вообще и правильно ли мы выбрали её число.
+:::
